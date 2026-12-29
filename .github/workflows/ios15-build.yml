@@ -1,0 +1,48 @@
+name: Build unsigned iOS 15 IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios15-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build for iPhone without signing
+        run: |
+          xcodebuild -version
+          xcodebuild -project ios/MuseSwitcher.xcodeproj \
+            -scheme MuseSwitcher -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build-ios15 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build
+
+      - name: Package and verify IPA
+        run: |
+          APP=build-ios15/Build/Products/Release-iphoneos/MuseSwitcher.app
+          PLIST="$APP/Info.plist"
+          test -f "$APP/Assets.car"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$PLIST")" = '15.0'
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")
+          test -f "$APP/$EXEC"
+          lipo -verify_arch arm64 "$APP/$EXEC"
+          mkdir -p ios15-package/Payload dist-ios15
+          cp -R "$APP" ios15-package/Payload/
+          (cd ios15-package && zip -qry ../dist-ios15/MuseSwitcher-ios15-unsigned.ipa Payload)
+          unzip -tq dist-ios15/MuseSwitcher-ios15-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuseSwitcher-ios15-unsigned
+          path: dist-ios15/MuseSwitcher-ios15-unsigned.ipa
+          if-no-files-found: error
