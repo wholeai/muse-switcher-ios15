@@ -1,0 +1,2716 @@
+import Foundation
+import Combine
+import Network
+import Photos
+import UIKit
+import WebKit
+import os
+
+/// Owns desktop-mode WKWebViews. iOS 17+ keeps a persistent WebKit store
+/// per account; iOS 15/16 switches one shared cookie jar through CookieVault.
+/// On those versions localStorage and IndexedDB are NOT isolated.
+@MainActor
+final class WebViewManager: ObservableObject {
+    static let shared = WebViewManager()
+
+    static let museURL = URL(string: "https://muse.ai")!
+    static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+
+    static var usesCookieVault: Bool {
+        if #available(iOS 17.0, *) { return false }
+        return true
+    }
+
+    @Published private(set) var legacyGroupBatchID: UUID?
+    @Published private var legacyReadyAccountID: UUID?
+    @Published private(set) var legacySessionErrorID: UUID?
+    private let cookieVault = CookieVault()
+    private var legacyOwnerID: UUID?
+    private var legacyLoadedPage: WKWebView?
+    private var legacyVisibleAccountID: UUID?
+    private var legacyRequest: (accountID: UUID, token: UUID)?
+    private var legacyCookieTask: Task<Void, Never>?
+    private var legacyRetirementFailures: [WKWebView] = []
+    private var legacyClosedPopups: [WKWebView] = []
+    private var webViews: [UUID: WKWebView] = [:]
+
+    func beginGroupBatch(_ id: UUID) {
+        if Self.usesCookieVault {
+            setLegacyVisibleAccount(nil)
+            // The group host must not reparent the Accounts tab's view.
+            // Its first turn snapshots and retires that page, even when
+            // the same account is first in line.
+            legacyReadyAccountID = nil
+            legacyGroupBatchID = id
+        }
+    }
+
+    func setLegacyVisibleAccount(_ id: UUID?) {
+        guard Self.usesCookieVault, legacyVisibleAccountID != id else { return }
+        let previous = legacyVisibleAccountID
+        legacyVisibleAccountID = id
+        if let previous { applyAutoApprove(accountID: previous, enabled: false) }
+        if let id, let account = accountStore?.account(id: id) {
+            applyAutoApprove(accountID: id, enabled: account.autoApprove, full: account.autoApproveFull)
+        }
+    }
+
+    func endGroupBatch(_ id: UUID) {
+        if legacyGroupBatchID == id {
+            legacyReadyAccountID = nil // Accounts remounts its own view on return.
+            legacyRequest = nil      // A cancelled turn cannot load a page after teardown.
+            legacyGroupBatchID = nil
+        }
+    }
+
+    func canDisplay(accountID: UUID, webView: WKWebView) -> Bool {
+        webViews[accountID] === webView && (!Self.usesCookieVault || legacyReadyAccountID == accountID)
+    }
+
+    func waitForLegacySession(accountID: UUID, webView: WKWebView) async -> Bool {
+        await legacyCookieTask?.value
+        return !Task.isCancelled && canDisplay(accountID: accountID, webView: webView)
+    }
+    /// Last chat URL seen on screen per account, handed to the
+    /// hidden watcher so a page sitting on the muse.ai root (no
+    /// per-chat Review bar there) can fall back to that chat when
+    /// the root has no Approvals panel entry either. Persisted:
+    /// in-memory only meant every app relaunch forgot it, and a
+    /// never-reopened account then had no last-chat route at all.
+    private var lastChatURLs: [UUID: String] = [:]
+
+    private static func lastChatDefaultsKey(_ accountID: UUID) -> String {
+        "autoApproveLastChatURL.\(accountID.uuidString)"
+    }
+
+    /// Records a chat URL as the account's last chat (memory +
+    /// UserDefaults). Non-chat muse.ai pages never overwrite it:
+    /// root/Settings/Library are exactly the pages the fallback
+    /// has to escape FROM, not fall back TO.
+    func recordLastChatURL(accountID: UUID, url: URL) {
+        guard url.scheme == "https",
+              let host = url.host?.lowercased(),
+              host == "muse.ai" || host.hasSuffix(".muse.ai"),
+              url.path.hasPrefix("/chat/") || url.path.hasPrefix("/c/")
+                || url.path.hasPrefix("/thread/") else { return }
+        let value = url.absoluteString
+        guard lastChatURLs[accountID] != value else { return }
+        lastChatURLs[accountID] = value
+        UserDefaults.standard.set(value, forKey: Self.lastChatDefaultsKey(accountID))
+    }
+
+    private func lastChatURL(accountID: UUID) -> String {
+        if let cached = lastChatURLs[accountID] { return cached }
+        let stored = UserDefaults.standard.string(
+            forKey: Self.lastChatDefaultsKey(accountID)) ?? ""
+        if !stored.isEmpty { lastChatURLs[accountID] = stored }
+        return stored
+    }
+    /// Accounts whose store check / seeding has finished. Cookies are never
+    /// read back into the mirror before this, so a half-seeded store can
+    /// never be saved over a good mirror.
+    private var readyAccountIDs: Set<UUID> = []
+    private var saveTasks: [UUID: Task<Void, Never>] = [:]
+    /// The login popup currently on screen, if any, and the account web
+    /// view that opened it (always the account's own web view, never
+    /// another popup — presentPopup resolves the chain). Published so
+    /// ContentView can overlay it full screen. A popup exists only while
+    /// it is visible: closing it clears this same state, so a login can
+    /// never disappear into a hidden window.
+    @Published private(set) var popupWebView: WKWebView?
+    @Published private(set) var popupHost: String?
+    /// Download state for the banner in ContentView. WKWebView has no
+    /// built-in download handling: without the WKDownloadDelegate in
+    /// WebViewNavigationHandler, tapping a ZIP attachment in a chat did
+    /// nothing at all — no file, no error. Finished files land in the
+    /// app's Documents folder, which Info.plist exposes to the Files app
+    /// (UIFileSharingEnabled), and the banner offers the share sheet so
+    /// the file can be moved to iCloud/Files in one tap.
+    @Published private(set) var downloadMessage: String?
+    @Published private(set) var downloadedFileURL: URL?
+
+    func downloadDidStart(name: String) {
+        downloadedFileURL = nil
+        downloadMessage = "Downloading \(name)…"
+    }
+    func downloadDidProgress(name: String, fraction: Double) {
+        downloadMessage = "Downloading \(name)… \(Int(fraction * 100))%"
+    }
+    /// A finished download is already in Documents (Files) — that copy
+    /// is the fallback and is never removed here. Images/videos are
+    /// ALSO added to Photos, which is where the user looks for them;
+    /// a denied Photos permission or a format Photos refuses leaves
+    /// the Files copy plus the banner's Share button (Share → Save
+    /// Image/Video) and says so, instead of failing silently. The
+    /// add-only authorization needs NSPhotoLibraryAddUsageDescription
+    /// in Info.plist: without it iOS kills the app the moment Photos
+    /// is touched, which is exactly what WebKit's own long-press
+    /// "Save to Photos" did before that key existed.
+    func downloadDidFinish(fileURL: URL) {
+        downloadedFileURL = fileURL
+        let name = fileURL.lastPathComponent
+        guard let kind = WebViewNavigationHandler.mediaKind(
+            forExtension: fileURL.pathExtension) else {
+            downloadMessage = "Saved \(name) — in Files › On My iPhone › Muse Switcher"
+            return
+        }
+        downloadMessage = "Saved \(name) — adding to Photos…"
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            Task { @MainActor in
+                // A newer download (or a dismiss) owns the banner now.
+                guard self.downloadedFileURL == fileURL else { return }
+                switch status {
+                case .authorized, .limited:
+                    self.addToPhotos(fileURL: fileURL, kind: kind)
+                case .denied, .restricted:
+                    self.downloadMessage = "Saved \(name) in Files › On My iPhone › Muse Switcher — Photos access is off, so it was not added to Photos. Use Share, or turn on Photos access in Settings."
+                default:
+                    self.downloadMessage = "Saved \(name) in Files › On My iPhone › Muse Switcher — could not add it to Photos. Use Share to save it manually."
+                }
+            }
+        }
+    }
+
+    private func addToPhotos(fileURL: URL, kind: WebViewNavigationHandler.MediaKind) {
+        let name = fileURL.lastPathComponent
+        PHPhotoLibrary.shared().performChanges({
+            let request = PHAssetCreationRequest.forAsset()
+            request.addResource(
+                with: kind == .video ? .video : .photo,
+                fileURL: fileURL,
+                options: nil)
+        }) { success, error in
+            Task { @MainActor in
+                guard self.downloadedFileURL == fileURL else { return }
+                if success {
+                    self.downloadMessage = "Saved \(name) to Photos — also in Files › On My iPhone › Muse Switcher"
+                } else {
+                    let reason = error?.localizedDescription ?? "Photos refused this file"
+                    self.downloadMessage = "Saved \(name) in Files › On My iPhone › Muse Switcher — not added to Photos (\(reason)). Use Share to save it manually."
+                }
+            }
+        }
+    }
+    func downloadDidFail(name: String, error: Error) {
+        downloadedFileURL = nil
+        downloadMessage = "Download failed (\(name)): \(error.localizedDescription)"
+    }
+    func dismissDownloadMessage() {
+        downloadMessage = nil
+        downloadedFileURL = nil
+    }
+    private var popupOpener: WKWebView?
+    private let navigationHandler = WebViewNavigationHandler()
+    private weak var accountStore: AccountStore?
+
+    private init() {}
+
+    /// Called once by AccountStore.init, so page-load saves know where the
+    /// mirror lives. Weak: the store owns the app's lifetime, not us.
+    func attach(store: AccountStore) {
+        accountStore = store
+    }
+
+    // MARK: - Per-account proxy
+
+    /// The account's proxy as WebKit wants it: empty (direct, system
+    /// settings) unless the account has an active, well-formed proxy.
+    /// The password comes from the Keychain at apply time and is
+    /// handed to ProxyConfiguration via applyCredential — it is never
+    /// embedded in a URL or written to disk by this app.
+    @available(iOS 17.0, *)
+    static func proxyConfigurations(for account: MuseAccount) -> [ProxyConfiguration] {
+        guard let settings = account.proxy, settings.isActive else { return [] }
+        let password = settings.username == nil
+            ? nil : ProxyKeychain.load(accountID: account.id)
+        guard let configuration = makeProxyConfiguration(settings: settings, password: password)
+        else { return [] }
+        return [configuration]
+    }
+
+    /// Builds one ProxyConfiguration from settings + password, or nil
+    /// when the port cannot be represented (validation already keeps
+    /// it in 1...65535, so nil here means hand-edited data).
+    @available(iOS 17.0, *)
+    static func makeProxyConfiguration(
+        settings: AccountProxySettings,
+        password: String?
+    ) -> ProxyConfiguration? {
+        guard (1...65535).contains(settings.port),
+              let port = NWEndpoint.Port(rawValue: UInt16(settings.port)) else {
+            return nil
+        }
+        let endpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host(settings.host), port: port)
+        var configuration: ProxyConfiguration
+        switch settings.type {
+        case .socks5:
+            configuration = ProxyConfiguration(socksv5Proxy: endpoint)
+        case .http:
+            // tlsOptions nil = plain HTTP CONNECT to the proxy; the
+            // TLS to muse.ai is built inside that tunnel.
+            configuration = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
+        }
+        if let username = settings.username, let password {
+            configuration.applyCredential(username: username, password: password)
+        }
+        return configuration
+    }
+
+    /// Desktop-parity "Test connection": one HEAD request to muse.ai
+    /// through the entered proxy (not the saved one), so the form can
+    /// prove the endpoint + credentials before saving. URLSession
+    /// with the same ProxyConfiguration the web view will use.
+    static func testProxy(settings: AccountProxySettings, password: String?) async -> String {
+        // Do not run a direct test and present it as a successful proxy test.
+        guard #available(iOS 17.0, *) else { return L("Dedicated proxies require iOS 17 or later.") }
+        guard let configuration = makeProxyConfiguration(settings: settings, password: password)
+        else {
+            return "Proxy unavailable (the host or port is not usable)"
+        }
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.proxyConfigurations = [configuration]
+        sessionConfiguration.timeoutIntervalForRequest = 8
+        sessionConfiguration.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: sessionConfiguration)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: museURL)
+        request.httpMethod = "HEAD"
+        let start = Date()
+        do {
+            let (_, response) = try await session.data(for: request)
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 200
+            return "Proxy reachable · \(ms) ms (HTTP \(code))"
+        } catch {
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            return "Proxy unavailable (\(error.localizedDescription), took \(ms) ms)"
+        }
+    }
+
+    // MARK: - Web views
+
+    /// Returns the account's web view, creating it on first use.
+    ///
+    /// On iOS 15/16, requesting a view also schedules activation of its
+    /// snapshot. The dormant view does not load until activation finishes.
+    /// On iOS 17+, first creation checks the per-account store:
+    /// - store empty (account from before this update, or freshly imported
+    ///   with a new UUID): seed it from the accounts.json cookies, wait for
+    ///   every setCookie to finish, then load;
+    /// - store already has cookies: they are live and possibly newer than
+    ///   the mirror (server rotation), so none of them is overwritten. Only
+    ///   cookies that are MISSING from the store are filled in from the
+    ///   mirror — session-only cookies are not guaranteed to survive an
+    ///   app relaunch even in a persistent store, and without this a session-cookie login
+    ///   would be lost on the next launch while analytics cookies made the
+    ///   store look "non-empty". Expired mirror cookies are never seeded.
+    /// Either way the first load happens only after seeding completes.
+    func webView(for account: MuseAccount) -> WKWebView {
+        if let existing = webViews[account.id],
+           !Self.usesCookieVault || existing !== legacyLoadedPage || legacyReadyAccountID == account.id {
+            if Self.usesCookieVault { requestLegacySession(for: account.id, webView: existing) }
+            return existing
+        }
+        let config = WKWebViewConfiguration()
+        if #available(iOS 17.0, *) {
+            let dataStore = WKWebsiteDataStore(forIdentifier: account.id)
+            dataStore.proxyConfigurations = Self.proxyConfigurations(for: account)
+            config.websiteDataStore = dataStore
+        } else {
+            // No per-account proxy API: use the normal system connection.
+            config.websiteDataStore = .default()
+        }
+        // Ask for the desktop site, not the mobile one.
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.allowsInlineMediaPlayback = true
+        config.userContentController.addUserScript(WKUserScript(
+            source: QuotaService.userScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        // Auto-approve watcher with THIS account's opt-in baked in. The
+        // script itself refuses non-muse.ai pages; toggling the setting
+        // later flips the flag live (applyAutoApprove) and every
+        // navigation finish re-applies the stored value, so a stale
+        // baked-in value can never outlive a toggle.
+        config.userContentController.addUserScript(WKUserScript(
+            source: AutoApproveScript.source(enabled: !Self.usesCookieVault && account.autoApprove, full: account.autoApproveFull),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        // Floating quote-reply pill (upstream cd98a53, touch-adapted):
+        // independent of auto-approve — every account gets it. The
+        // script itself refuses non-muse.ai / non-https pages.
+        config.userContentController.addUserScript(WKUserScript(
+            source: QuoteReplyScript.source,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        // Reading-history scroll guard (upstream cb5e8d2, ported):
+        // reading older messages must not be yanked to the bottom by
+        // Muse web's own programmatic scroll. Main frame only; the
+        // script itself refuses non-muse.ai / non-https pages.
+        config.userContentController.addUserScript(WKUserScript(
+            source: ScrollGuardScript.source,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = Self.desktopUserAgent
+        webView.navigationDelegate = navigationHandler
+        webView.uiDelegate = navigationHandler
+        webViews[account.id] = webView
+        if !account.isLoggedIn {
+            // Fresh / logged-out account: the next thing this view does
+            // is sign in, so arm auth-flow containment for its first hop
+            // off muse.ai, whatever IdP host that is.
+            navigationHandler.armAuthFlow(webView)
+        }
+
+        if Self.usesCookieVault {
+            requestLegacySession(for: account.id, webView: webView)
+        } else {
+            prepareCookies(for: account, in: webView)
+        }
+        return webView
+    }
+
+    /// Flips the auto-approve mode flags in the account's live page.
+    /// No-op if the page is not alive; the next load picks up the
+    /// stored value.
+    func applyAutoApprove(accountID: UUID, enabled: Bool, full: Bool = false) {
+        guard let webView = webViews[accountID] else { return }
+        let effective = enabled && (!Self.usesCookieVault || legacyVisibleAccountID == accountID)
+        webView.evaluateJavaScript(
+            "window.__museAutoApprove = \(effective ? "true" : "false");"
+                + "window.__museAutoApproveFull = \(effective && full ? "true" : "false");",
+            completionHandler: nil)
+    }
+
+    /// One native watcher tick for an account: re-assert the stored
+    /// mode, tell the page whether the user is looking at it (only a
+    /// hidden watcher page may open the Approvals panel itself or
+    /// fall back from root to the last chat; the per-chat Review
+    /// bar is opened on visible pages too), and scan now — JS
+    /// timers in a hidden WKWebView can be throttled, so the native
+    /// tick is what guarantees the scan runs. Native code itself
+    /// never navigates or reloads the page.
+    func scanAutoApprove(accountID: UUID, hidden: Bool) {
+        guard !Self.usesCookieVault || (!hidden && legacyReadyAccountID == accountID) else { return }
+        guard let webView = webViews[accountID],
+              let account = accountStore?.accounts.first(where: { $0.id == accountID }),
+              account.autoApprove else { return }
+        if !hidden, let url = webView.url {
+            recordLastChatURL(accountID: accountID, url: url)
+        }
+        let lastChat = lastChatURL(accountID: accountID)
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+        let js = "window.__museAutoApprove = true;"
+            + "window.__museAutoApproveFull = \(account.autoApproveFull ? "true" : "false");"
+            + "window.__museAutoApproveHidden = \(hidden ? "true" : "false");"
+            + "window.__museAutoApproveLastChatUrl = '\(lastChat)';"
+            + "if (typeof window.__museScanAutoApprove === 'function')"
+            + " window.__museScanAutoApprove();"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    /// Drains the page-side auto-approve click queue into the audit log.
+    /// Entries carry time + button label only; the account is added here.
+    func drainAutoApproveLog(accountID: UUID) {
+        guard let webView = webViews[accountID],
+              let store = accountStore,
+              let account = store.accounts.first(where: { $0.id == accountID }),
+              account.autoApprove else { return }
+        let js = "JSON.stringify((typeof window.__museAutoApproveDrainLog === 'function') ? window.__museAutoApproveDrainLog() : [])"
+        webView.evaluateJavaScript(js) { result, _ in
+            Task { @MainActor in
+                guard let raw = result as? String,
+                      let data = raw.data(using: .utf8),
+                      let items = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
+                      !items.isEmpty else { return }
+                let entries = items.map { item -> AutoApproveLogEntry in
+                    let atMs = (item["at"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970 * 1000
+                    let label = String(((item["label"] as? String) ?? "Allow").prefix(32))
+                    return AutoApproveLogEntry(
+                        accountID: accountID,
+                        accountName: account.name,
+                        at: Date(timeIntervalSince1970: atMs / 1000),
+                        label: label)
+                }
+                store.appendAutoApproveLog(entries)
+            }
+        }
+    }
+
+    /// The account's web view if one is already alive; never creates one.
+    func existingWebView(for accountID: UUID) -> WKWebView? {
+        webViews[accountID]
+    }
+
+    /// Accounts that currently have a live web view.
+    var liveAccountIDs: [UUID] {
+        if Self.usesCookieVault { return legacyReadyAccountID.map { [$0] } ?? [] }
+        return Array(webViews.keys)
+    }
+
+    /// Drops the account's web view from memory. The persistent data store
+    /// (the login) is deliberately left alone, so this is safe for memory
+    /// pressure as well as for deletion; purgeAccountData(for:) is the one
+    /// that wipes the login, and AccountStore.removeAccount calls it.
+    func discardWebView(for accountID: UUID) {
+        // Legacy pages are retired in the cookie queue, never synchronously
+        // discarded while a transition might still need their final cookies.
+        guard !Self.usesCookieVault else { return }
+        saveTasks[accountID]?.cancel()
+        saveTasks.removeValue(forKey: accountID)
+        // Leave the registry first: every async callback (cookie seeding,
+        // navigation finished, the delayed quota retry, a cookie save
+        // already in flight) checks identity against it and turns into a
+        // no-op from here on.
+        let webView = webViews.removeValue(forKey: accountID)
+        readyAccountIDs.remove(accountID)
+        // A login popup opened by this account dies with it: its store
+        // is the account's store, and a popup without an account behind
+        // it would be a window onto a login that no longer belongs to
+        // anyone.
+        if let webView, popupOpener === webView, let popup = popupWebView {
+            dismissPopup(popup)
+        }
+        guard let webView = webView else { return }
+        webView.stopLoading()
+        // Unload the page, not just stop it. Something else may still
+        // retain this web view for a while (ContentView keeps the last
+        // opened one so reopening is instant, a quota read in flight
+        // captures it), and a merely-stopped muse.ai page keeps its JS,
+        // timers and session alive in memory — able to write cookies or
+        // local storage back into a data store that purgeAccountData is
+        // about to wipe, and to answer quota reads for a deleted account.
+        // about:blank tears the page down; its navigation-finished
+        // callback finds no registry entry and does nothing.
+        if let blank = URL(string: "about:blank") {
+            webView.load(URLRequest(url: blank))
+        }
+    }
+
+    /// Deletes the account's stored login. On iOS 15/16 only the current
+    /// owner can have cookies in the shared jar; deleting an inactive
+    /// account must not log out the current one.
+    func purgeAccountData(for accountID: UUID) {
+        lastChatURLs.removeValue(forKey: accountID)
+        UserDefaults.standard.removeObject(
+            forKey: Self.lastChatDefaultsKey(accountID))
+        if #available(iOS 17.0, *) {
+            discardWebView(for: accountID)
+            let store = WKWebsiteDataStore(forIdentifier: accountID)
+            store.proxyConfigurations = []
+            store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
+        } else {
+            saveTasks.removeValue(forKey: accountID)?.cancel()
+            enqueueCookieWork {
+                do { try self.cookieVault.remove(accountID) }
+                catch { Self.cookieLog.error("Could not remove an account snapshot") }
+                if self.legacyOwnerID == accountID {
+                    self.legacyReadyAccountID = nil
+                    await self.retireLegacyPages(owner: accountID)
+                    let cleared = await CookieVault.clear(WKWebsiteDataStore.default().httpCookieStore)
+                    if !cleared { Self.cookieLog.error("Could not fully clear the deleted account's cookies") }
+                    self.legacyOwnerID = nil
+                } else {
+                    self.webViews.removeValue(forKey: accountID)
+                }
+            }
+        }
+    }
+
+    // MARK: - Shared cookie store (iOS 15/16)
+
+    private static let cookieLog = Logger(subsystem: "com.fallahibagaskara.muse-switcher", category: "CookieVault")
+
+    /// Serializes cookie work across actor suspension points. MainActor on
+    /// its own does not prevent two async switch operations from interleaving.
+    private func enqueueCookieWork(_ work: @escaping @MainActor () async -> Void) {
+        let previous = legacyCookieTask
+        legacyCookieTask = Task {
+            await previous?.value
+            await work()
+        }
+    }
+
+    private func requestLegacySession(for id: UUID, webView: WKWebView) {
+        if legacyRequest?.accountID == id { return }
+        if legacyRequest == nil, legacyReadyAccountID == id { return }
+        let token = UUID()
+        legacyRequest = (id, token)
+        legacySessionErrorID = nil
+        enqueueCookieWork { [weak webView] in
+            guard self.legacyRequest?.token == token else { return }
+            defer { if self.legacyRequest?.token == token { self.legacyRequest = nil } }
+            guard let webView, self.webViews[id] === webView,
+                  let account = self.accountStore?.account(id: id) else { return }
+            if self.legacyReadyAccountID == id { return }
+            let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+            do {
+                // Decode before changing the current session. A missing file
+                // means first use/import; an empty file means signed out.
+                let outgoing = self.legacyOwnerID
+                var incoming = try self.cookieVault.read(id) ?? account.cookies
+                self.legacyReadyAccountID = nil
+                await self.retireLegacyPages(owner: outgoing)
+                guard self.legacyRetirementFailures.isEmpty else {
+                    self.legacySessionErrorID = id
+                    return
+                }
+                if let outgoing, self.accountStore?.account(id: outgoing) != nil {
+                    let cookies = await CookieVault.cookies(in: cookieStore)
+                    if self.accountStore?.account(id: outgoing) != nil {
+                        let snapshot = try self.persistLegacyCookies(cookies, accountID: outgoing)
+                        if outgoing == id { incoming = snapshot }
+                    }
+                }
+                // Once deletion starts the jar may be partial; don't save
+                // that partial jar over the outgoing snapshot on a retry.
+                self.legacyOwnerID = nil
+                guard await CookieVault.clear(cookieStore) else {
+                    self.legacySessionErrorID = id
+                    return
+                }
+                guard self.accountStore?.account(id: id) != nil else { return }
+                guard self.legacyRequest?.token == token else { return }
+                await CookieVault.restore(incoming, to: cookieStore)
+                self.legacyOwnerID = id
+                guard self.accountStore?.account(id: id) != nil,
+                      self.legacyRequest?.token == token else { return }
+                // Requests superseded during a switch may have left blank
+                // placeholders. Only the chosen view is ever loaded.
+                self.webViews = [id: webView]
+                self.legacyLoadedPage = webView
+                self.legacyReadyAccountID = id
+                webView.load(URLRequest(url: Self.museURL))
+            } catch {
+                Self.cookieLog.error("Could not persist or restore an account snapshot")
+                self.legacySessionErrorID = id
+            }
+        }
+    }
+
+    private func retireLegacyPages(owner: UUID?) async {
+        var pages = legacyRetirementFailures
+        legacyRetirementFailures = []
+        if let owner, let outgoing = legacyLoadedPage {
+            legacyLoadedPage = nil
+            if webViews[owner] === outgoing { webViews.removeValue(forKey: owner) }
+            saveTasks.removeValue(forKey: owner)?.cancel()
+            if popupOpener === outgoing, let popup = popupWebView { dismissPopup(popup) }
+            pages.append(outgoing)
+        }
+        pages += legacyClosedPopups
+        legacyClosedPopups = []
+        for page in pages {
+            let retirement = CookieVaultPageRetirement()
+            if !(await retirement.retire(page)) { legacyRetirementFailures.append(page) }
+        }
+    }
+
+    @discardableResult
+    private func persistLegacyCookies(_ cookies: [HTTPCookie], accountID: UUID) throws -> [StoredCookie] {
+        let snapshot = Self.sortedCookies(cookies)
+        try cookieVault.write(snapshot, for: accountID)
+        accountStore?.updateCookies(id: accountID, cookies: snapshot)
+        return snapshot
+    }
+
+    private static func sortedCookies(_ cookies: [HTTPCookie]) -> [StoredCookie] {
+        cookies.map(CookieSync.storedCookie(from:)).sorted {
+            ($0.domain, $0.path, $0.name) < ($1.domain, $1.path, $1.name)
+        }
+    }
+
+    // MARK: - Seeding
+
+    private func prepareCookies(for account: MuseAccount, in webView: WKWebView) {
+        let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
+        cookieStore.getAllCookies { liveCookies in
+            Task { @MainActor in
+                // Deleted or discarded while we were looking: do nothing,
+                // and in particular do not resurrect a purged store.
+                guard self.webViews[account.id] === webView else { return }
+
+                let liveKeys = Set(liveCookies.map {
+                    Self.cookieKey(domain: $0.domain, path: $0.path, name: $0.name)
+                })
+                let now = Date().timeIntervalSince1970
+                let missing = account.cookies.filter { stored in
+                    if let expires = stored.expiresDate, stored.session != true, expires <= now {
+                        return false
+                    }
+                    let key = Self.cookieKey(domain: stored.domain, path: stored.path, name: stored.name)
+                    return !liveKeys.contains(key)
+                }
+
+                let group = DispatchGroup()
+                for stored in missing {
+                    guard let cookie = CookieSync.httpCookie(from: stored) else { continue }
+                    group.enter()
+                    cookieStore.setCookie(cookie) {
+                        group.leave()
+                    }
+                }
+                group.notify(queue: .main) {
+                    Task { @MainActor in
+                        guard self.webViews[account.id] === webView else { return }
+                        self.readyAccountIDs.insert(account.id)
+                        webView.load(URLRequest(url: Self.museURL))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Identity of a cookie for the "is it already live?" check, normalised
+    /// so a mirror entry cannot slip past and overwrite a live cookie: a
+    /// __Host- cookie imported as ".muse.ai" lives in WebKit as
+    /// "muse.ai" with Path=/, and the two must count as the same cookie.
+    private static func cookieKey(domain: String, path: String, name: String) -> String {
+        let host = String(domain.lowercased().drop(while: { $0 == "." }))
+        let effectivePath = name.hasPrefix("__Host-") ? "/" : (path.isEmpty ? "/" : path)
+        return "\(host)|\(effectivePath)|\(name)"
+    }
+
+    // MARK: - Cookie mirror
+
+    /// Reads the live cookies out of an account's web view into the mirror.
+    /// No-op until that account's seeding has finished; the value guards
+    /// (never empty-over-good, never lose every auth cookie) live in
+    /// AccountStore.updateCookies.
+    func saveCookies(for accountID: UUID, into store: AccountStore) {
+        saveCookies(for: accountID, into: store, completion: {})
+    }
+
+    private func saveCookies(for accountID: UUID, into store: AccountStore, completion: @escaping () -> Void) {
+        if Self.usesCookieVault {
+            enqueueCookieWork {
+                defer { completion() }
+                guard self.legacyOwnerID == accountID, store.account(id: accountID) != nil else { return }
+                let cookies = await CookieVault.cookies(in: WKWebsiteDataStore.default().httpCookieStore)
+                guard store.account(id: accountID) != nil else { return }
+                do { try self.persistLegacyCookies(cookies, accountID: accountID) }
+                catch { Self.cookieLog.error("Could not save an account snapshot") }
+            }
+            return
+        }
+        guard readyAccountIDs.contains(accountID), let webView = webViews[accountID] else {
+            completion()
+            return
+        }
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+            Task { @MainActor in
+                // Deleted or discarded while the read was in flight: drop
+                // the result instead of mirroring it. AccountStore
+                // .updateCookies already refuses unknown accounts, so
+                // this is the second lock on the same door — a save that
+                // started before a delete can never write the account
+                // back into accounts.json.
+                guard self.webViews[accountID] === webView else {
+                    completion()
+                    return
+                }
+                // Sorted, because getAllCookies order is not stable and an
+                // unsorted mirror would look "changed" on every page load.
+                store.updateCookies(id: accountID, cookies: Self.sortedCookies(cookies))
+                completion()
+            }
+        }
+    }
+
+    /// Saves cookies for every account that has a live web view, under a
+    /// background task so the async cookie reads actually finish when this
+    /// is called from scenePhase .background instead of being cut off by
+    /// suspension.
+    func saveAllCookies(into store: AccountStore) {
+        let accountIDs = Self.usesCookieVault
+            ? (legacyRequest?.accountID ?? legacyOwnerID).map { [$0] } ?? []
+            : Array(webViews.keys)
+        guard !accountIDs.isEmpty else { return }
+
+        var taskID = UIBackgroundTaskIdentifier.invalid
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "Save Muse cookies") {
+            if taskID != .invalid {
+                UIApplication.shared.endBackgroundTask(taskID)
+                taskID = .invalid
+            }
+        }
+        let group = DispatchGroup()
+        for accountID in accountIDs {
+            group.enter()
+            saveCookies(for: accountID, into: store) {
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            if taskID != .invalid {
+                UIApplication.shared.endBackgroundTask(taskID)
+                taskID = .invalid
+            }
+        }
+    }
+
+    /// Debounced mirror save after page loads: a navigation that rotates
+    /// the session cookie is mirrored ~2 seconds later, and a burst of
+    /// navigations collapses into one read.
+    private func scheduleCookieSave(for accountID: UUID) {
+        saveTasks[accountID]?.cancel()
+        saveTasks[accountID] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let self = self, let store = self.accountStore else { return }
+            self.saveTasks[accountID] = nil
+            self.saveCookies(for: accountID, into: store)
+        }
+    }
+
+    // MARK: - Login popup
+
+    func canOpenPopup(from opener: WKWebView) -> Bool {
+        if !Self.usesCookieVault { return true }
+        guard let id = legacyReadyAccountID, let page = webViews[id] else { return false }
+        return opener === page || (opener === popupWebView && popupOpener === page)
+    }
+
+    /// Shows a login popup (Meta / Google / Apple sign-in) opened by an
+    /// account's web view. The popup itself was already built from the
+    /// opener's data store by WebViewNavigationHandler; this only puts it
+    /// on screen. One popup at a time: a login flow never needs two, and
+    /// a stale one is closed rather than stacked invisibly behind the
+    /// new one. A popup whose opener is itself a popup (a second
+    /// window.open from inside the login page) is re-rooted to the
+    /// account's own web view, so closing it reloads the account, not
+    /// the other popup.
+    func presentPopup(_ popup: WKWebView, opener: WKWebView) {
+        let rootOpener = (popupWebView === opener ? popupOpener : nil) ?? opener
+        if let old = popupWebView, old !== popup {
+            dismissPopup(old)
+        }
+        popupOpener = rootOpener
+        popupHost = popup.url?.host
+        popupWebView = popup
+    }
+
+    /// Closes the login popup. With reloadOpener the account's own web
+    /// view reloads — used when the popup landed back on muse.ai, which
+    /// means the login finished in the shared store, so the account now
+    /// comes up logged in. The mirror is saved right away too, so the
+    /// fresh session is on disk even if the app is backgrounded before
+    /// the reload's debounced save runs.
+    func dismissPopup(_ popup: WKWebView, reloadOpener: Bool = false) {
+        guard popupWebView === popup else { return }
+        navigationHandler.forgetPopup(popup)
+        popup.stopLoading()
+        if Self.usesCookieVault {
+            popup.uiDelegate = nil
+            popup.navigationDelegate = nil
+            popup.loadHTMLString("<!doctype html>", baseURL: nil)
+            legacyClosedPopups.append(popup)
+        }
+        popupWebView = nil
+        popupHost = nil
+        let opener = popupOpener
+        popupOpener = nil
+        if reloadOpener, let opener, webViews.values.contains(where: { $0 === opener }) {
+            opener.reload()
+            if let accountID = webViews.first(where: { $0.value === opener })?.key,
+               let store = accountStore {
+                saveCookies(for: accountID, into: store)
+            }
+        }
+    }
+
+    /// Called by WebViewNavigationHandler as the popup navigates, so the
+    /// popup title shows the CURRENT host (anti-phishing under
+    /// containment), not only the host at didFinish.
+    func popupDidNavigate(_ popup: WKWebView, host: String?) {
+        guard popupWebView === popup else { return }
+        popupHost = host
+    }
+
+    // MARK: - Navigation
+
+    /// Called by WebViewNavigationHandler on every finished navigation.
+    /// The account is found by web view identity, so there is no second
+    /// registry to keep in sync and no reference cycle.
+    func navigationDidFinish(_ webView: WKWebView) {
+        if webView === popupWebView {
+            // Login popup only: show its host in the popup title so the
+            // user can see they are on accounts.google.com / Meta, not a
+            // spoofed page. No quota read, no cookie save — the popup is
+            // not an account web view, and its store is the opener's.
+            popupHost = webView.url?.host
+            return
+        }
+        guard let accountID = webViews.first(where: { $0.value === webView })?.key else { return }
+        if let url = webView.url {
+            recordLastChatURL(accountID: accountID, url: url)
+        }
+        if let account = accountStore?.accounts.first(where: { $0.id == accountID }),
+           account.isLoggedIn {
+            // A live session exists: sign-in is over, ordinary external
+            // links go back to Safari.
+            navigationHandler.disarmAuthFlow(webView)
+        }
+        scheduleCookieSave(for: accountID)
+        // Re-apply the stored auto-approve opt-in (the document-start
+        // script may carry a value baked in before a toggle).
+        if let account = accountStore?.accounts.first(where: { $0.id == accountID }) {
+            applyAutoApprove(accountID: accountID, enabled: account.autoApprove,
+                             full: account.autoApproveFull)
+        }
+        drainAutoApproveLog(accountID: accountID)
+        QuotaService.shared.refresh(accountID: accountID, webView: webView)
+        // The page runtime can still be warming up at didFinish, so the first
+        // quota read may find nothing. A failed read does not arm the
+        // throttle, so one delayed retry is cheap; if the first read
+        // succeeded, the throttle turns this into a no-op.
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard let self = self, self.webViews[accountID] === webView else { return }
+            QuotaService.shared.refresh(accountID: accountID, webView: webView)
+        }
+    }
+}
+
+/// Navigation policy for an account's web view (and its login popup):
+/// auth-flow containment, the same rule as Android.
+///
+/// Desktop never ejects a main-frame navigation at all (decidePolicyFor
+/// always allows; only window.open to a non-auth host is sent outside),
+/// which is why desktop sign-in survives whatever IdP host chain muse.ai
+/// uses. Ejecting every non-listed hop to Safari -- the old iOS/Android
+/// rule -- threw direct sign-in out of the app the moment the login
+/// crossed a host nobody had listed, and the login then completed in
+/// Safari's jar while the app stayed logged out.
+///
+/// Containment keeps the ordinary-link-to-Safari behaviour only for a
+/// plain external link on a logged-in muse.ai page:
+/// - subframes never eject (an IdP/captcha iframe is not the user
+///   leaving);
+/// - inside the login popup every http(s) host stays in-app until it
+///   lands back on muse.ai or the user closes it (the popup title shows
+///   the current host, ContentView.PopupWebView);
+/// - in the main view, a hop to a known auth host, a hop while a
+///   sign-in is armed (fresh / logged-out account, popup opened, auth
+///   host already visited), and any hop while already off muse.ai
+///   (mid-flow) all stay in-app;
+/// - non-http(s) schemes are blocked, never handed to another app
+///   mid-login. about:/blob:/data: load as before.
+/// Logging is host + decision only, never path/query/token.
+@MainActor
+final class WebViewNavigationHandler: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    /// Popups currently alive, tracked by identity. WKUIDelegate calls
+    /// land on the main thread, so no actor hop is needed to consult
+    /// this; WebViewManager owns the matching presentation state.
+    private var popups = NSHashTable<WKWebView>.weakObjects()
+    /// Account web views with an armed sign-in flow (see class doc).
+    private var authArmedViews = NSHashTable<WKWebView>.weakObjects()
+
+    private static let navLog = Logger(subsystem: "com.fallahibagaskara.muse-switcher",
+                                       category: "MuseSwitcherNav")
+    /// Progress observations for in-flight WKDownloads, by identity.
+    private var downloadProgress: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var downloadNames: [ObjectIdentifier: String] = [:]
+
+    /// File extensions that are downloads, not pages. An ordinary
+    /// external link to one of these used to be ejected to Safari,
+    /// where the file vanished into Safari's own download list (or
+    /// nowhere the user could find); keeping it in-app lets the
+    /// navigation-response policy turn it into a WKDownload instead.
+    private static let downloadExtensions: Set<String> = [
+        "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "csv", "txt", "md", "json", "xml", "ics",
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "svg",
+        "mp3", "wav", "m4a", "mp4", "mov", "m4v",
+        "dmg", "pkg", "ipa", "apk", "exe", "msi"
+    ]
+    static func isDownloadURL(_ url: URL) -> Bool {
+        downloadExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// Media Photos can actually hold. SVG/WebM deliberately stay
+    /// Files-only downloads: Photos refuses them, and a refused add
+    /// must never look like a lost file.
+    enum MediaKind {
+        case image
+        case video
+    }
+    private static let photoImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp"
+    ]
+    private static let photoVideoExtensions: Set<String> = [
+        "mp4", "mov", "m4v"
+    ]
+    static func mediaKind(forExtension ext: String) -> MediaKind? {
+        let ext = ext.lowercased()
+        if photoImageExtensions.contains(ext) { return .image }
+        if photoVideoExtensions.contains(ext) { return .video }
+        return nil
+    }
+    /// MIME types that are a photo/video, for the response policy: a
+    /// main-frame image/video response is a download (below), not a
+    /// page to display — displayable media was the whole bug, since
+    /// WebKit happily shows a PNG / plays an MP4 inline and no file
+    /// ever lands anywhere.
+    static func mediaKind(forMIMEType mimeType: String?) -> MediaKind? {
+        switch mimeType?.lowercased() {
+        case "image/png", "image/jpeg", "image/gif", "image/webp",
+             "image/heic", "image/heif", "image/tiff", "image/bmp":
+            return .image
+        case "video/mp4", "video/quicktime", "video/x-m4v":
+            return .video
+        default:
+            return nil
+        }
+    }
+    /// Canonical extension per MIME type, with the extensions that
+    /// already mean the same thing and must be kept as-is (a .jpeg
+    /// stays .jpeg, a .mov stays .mov).
+    private static let extensionForMIMEType: [String: (canonical: String, acceptable: Set<String>)] = [
+        "image/png": ("png", ["png"]),
+        "image/jpeg": ("jpg", ["jpg", "jpeg"]),
+        "image/gif": ("gif", ["gif"]),
+        "image/webp": ("webp", ["webp"]),
+        "image/heic": ("heic", ["heic"]),
+        "image/heif": ("heif", ["heif", "heic"]),
+        "video/mp4": ("mp4", ["mp4", "m4v"]),
+        "video/quicktime": ("mov", ["mov"]),
+        "video/x-m4v": ("m4v", ["m4v", "mp4"]),
+        "application/zip": ("zip", ["zip"]),
+        "application/pdf": ("pdf", ["pdf"])
+    ]
+    /// Fixes a suggested filename whose extension is missing, generic
+    /// (.bin), or contradicts the bytes (a PNG named .jpg): Photos and
+    /// Files both key off the extension, so a blob download suggested
+    /// as plain "download" would otherwise be unsavable to Photos.
+    /// Names whose extension already matches the MIME type — the
+    /// normal ZIP/image/video case — pass through untouched.
+    static func correctedFilename(_ name: String, mimeType: String?) -> String {
+        guard let mimeType = mimeType?.lowercased(),
+              let rule = extensionForMIMEType[mimeType] else { return name }
+        let ext = (name as NSString).pathExtension.lowercased()
+        if rule.acceptable.contains(ext) { return name }
+        let base = ext.isEmpty ? name : (name as NSString).deletingPathExtension
+        let stem = base.isEmpty ? "download" : base
+        return "\(stem).\(rule.canonical)"
+    }
+
+    private func logNav(_ decision: String, host: String?) {
+        Self.navLog.debug("decision=\(decision, privacy: .public) host=\(host ?? "", privacy: .public)")
+    }
+
+    func armAuthFlow(_ webView: WKWebView) {
+        if !authArmedViews.contains(webView) {
+            authArmedViews.add(webView)
+            logNav("auth-armed", host: nil)
+        }
+    }
+
+    func disarmAuthFlow(_ webView: WKWebView) {
+        if authArmedViews.contains(webView) {
+            authArmedViews.remove(webView)
+            logNav("auth-disarmed", host: nil)
+        }
+    }
+
+    static func isMuseHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return host == "muse.ai" || host.hasSuffix(".muse.ai")
+    }
+
+    /// Hosts that may START an in-app navigation from the main view.
+    /// Base rule is the desktop popup allowlist verbatim
+    /// (AppController.createWebViewWith) -- exact-or-subdomain for
+    /// muse.ai / meta.com / facebook.com, `contains` for google.com /
+    /// apple.com. meta.ai / instagram.com / fb.com are added on
+    /// evidence: they are in the desktop app's own Muse session domain
+    /// list (MUSE_ALLOWED_COOKIE_DOMAINS, CookieAndCrypto.swift)
+    /// alongside meta.com/facebook.com. The CDN/user-content domains
+    /// from that list are deliberately not added; containment keeps
+    /// them in-app if a login reaches them mid-flow.
+    /// Upstream b2dc852 OAuth/connector domains, exact-or-subdomain only.
+    /// The old `contains("google.com")` also matched google.com.evil.com;
+    /// that quirk is deliberately not kept on mobile.
+    static let oauthDomains = [
+        "muse.ai", "meta.com", "meta.ai", "facebook.com", "fb.com", "instagram.com",
+        "google.com", "googleapis.com", "googleusercontent.com",
+        "apple.com", "icloud.com",
+        "microsoft.com", "microsoftonline.com", "live.com", "onedrive.com", "sharepoint.com",
+        "dropbox.com", "box.com", "notion.so", "notion.com",
+        "github.com", "gitlab.com", "slack.com", "atlassian.com",
+        "linear.app", "figma.com", "zoom.us", "discord.com",
+        "x.com", "twitter.com", "spotify.com", "airtable.com",
+        "calendly.com", "hubspot.com", "salesforce.com", "stripe.com",
+    ]
+
+    static func isAllowedInAppHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return oauthDomains.contains { host == $0 || host.hasSuffix(".\($0)") }
+    }
+
+    /// OAuth-flow URL shape (upstream): a popup/main hop carrying these
+    /// markers stays contained even on an unlisted IdP host.
+    static func isOAuthFlowURL(_ url: URL) -> Bool {
+        let text = url.absoluteString
+        return text.range(
+            of: #"(?i)(/oauth|/authorize|/auth/|/login|/signin|/connect|[?&](client_id|redirect_uri|response_type|oauth_token|scope)=)"#,
+            options: .regularExpression) != nil
+    }
+
+    /// Whether this web view is a login popup (as opposed to an
+    /// account's own web view). Called from decidePolicyFor, which must
+    /// answer synchronously, so this is a plain identity check here --
+    /// the manager holds the same popup behind @MainActor.
+    func isPopup(_ webView: WKWebView) -> Bool {
+        popups.contains(webView)
+    }
+
+    /// Forgets a popup that the manager has closed, so a web view created
+    /// later at the same address is never mistaken for one.
+    func forgetPopup(_ webView: WKWebView) {
+        popups.remove(webView)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor in
+            WebViewManager.shared.navigationDidFinish(webView)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        // Subframes never eject: an iframe navigating (IdP widget,
+        // captcha) is not the user leaving the app.
+        if navigationAction.targetFrame?.isMainFrame == false {
+            logNav("in-app-subframe", host: url.host)
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if navigationAction.shouldPerformDownload {
+            // The page/link explicitly asked for a download (download
+            // attribute): hand it to WKDownload, in whichever web view
+            // (account or popup) it was tapped. This MUST come before
+            // the blob:/data: allow below: chat attachments download
+            // through blob: URLs, and allowing those first turned a
+            // PNG download into an image page and an MP4 download
+            // into inline playback (a ZIP only worked because the
+            // response policy cannot display it and downloaded it
+            // there instead). Login navigations never carry the
+            // download attribute, so containment is unaffected.
+            logNav("download-action", host: url.host)
+            decisionHandler(.download)
+            return
+        }
+        if scheme == "about" || scheme == "blob" || scheme == "data" {
+            decisionHandler(.allow)
+            return
+        }
+        guard scheme == "http" || scheme == "https" else {
+            // App-bounce schemes and friends: blocked, never handed to
+            // another app mid-login.
+            logNav("blocked-scheme-\(scheme)", host: url.host)
+            decisionHandler(.cancel)
+            return
+        }
+        if isPopup(webView) {
+            if Self.isMuseHost(url.host) {
+                // The popup landed back on muse.ai: the login finished
+                // in the shared store. Close the popup and reload the
+                // account's own web view so it comes up logged in.
+                logNav("popup-returned-muse", host: url.host)
+                Task { @MainActor in
+                    WebViewManager.shared.dismissPopup(webView, reloadOpener: true)
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            // Containment: any http(s) host stays in the popup until
+            // muse.ai or Close; the title tracks the current host.
+            logNav("in-app-popup", host: url.host)
+            Task { @MainActor in
+                WebViewManager.shared.popupDidNavigate(webView, host: url.host)
+            }
+            decisionHandler(.allow)
+            return
+        }
+        if Self.isAllowedInAppHost(url.host) {
+            if !Self.isMuseHost(url.host) { armAuthFlow(webView) }
+            logNav("in-app-auth", host: url.host)
+            decisionHandler(.allow)
+            return
+        }
+        let currentHost = webView.url?.host
+        if let currentHost, !Self.isMuseHost(currentHost) {
+            // Already off muse.ai: mid auth-flow. Contain until the
+            // flow lands back on muse.ai.
+            logNav("in-app-containment", host: url.host)
+            decisionHandler(.allow)
+            return
+        }
+        if authArmedViews.contains(webView) {
+            // First hop of an armed sign-in: this IS the login leaving
+            // for its IdP, whatever host that is this month.
+            logNav("in-app-armed", host: url.host)
+            decisionHandler(.allow)
+            return
+        }
+        if Self.isOAuthFlowURL(url) {
+            armAuthFlow(webView)
+            logNav("in-app-oauth-url", host: url.host)
+            decisionHandler(.allow)
+            return
+        }
+        if Self.isDownloadURL(url) {
+            // A file, not a page: keep it in-app so the response policy
+            // below can turn it into a download saved to Files, instead
+            // of ejecting it to Safari where the user cannot find it.
+            logNav("in-app-download-link", host: url.host)
+            decisionHandler(.allow)
+            return
+        }
+        // Ordinary external link on a logged-in muse.ai page.
+        logNav("external", host: url.host)
+        UIApplication.shared.open(url)
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard WebViewManager.shared.canOpenPopup(from: webView) else { return nil }
+        // A popup is contained whatever host it starts on (same as
+        // Android, where onCreateWindow gets no URL at all): pre-gating
+        // by host is what ejected sign-in when the IdP chain crossed an
+        // unlisted host. The popup title shows the current host and
+        // Close is always visible, so a contained page is never
+        // anonymous. Only a muse.ai target loads in the account's own
+        // web view instead, as before, and non-http(s) is refused.
+        armAuthFlow(webView)
+        guard let url = navigationAction.request.url,
+              url.absoluteString != "about:blank" else {
+            // window.open() with no URL yet: the real destination
+            // arrives next -- the login flow opens a blank window and
+            // then navigates it to the auth host.
+            logNav("popup-open-blank", host: nil)
+            return makePopup(from: webView, configuration: configuration)
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else {
+            logNav("popup-refused-scheme-\(scheme)", host: url.host)
+            return nil
+        }
+        if Self.isMuseHost(url.host) {
+            logNav("popup-muse-in-main", host: url.host)
+            webView.load(URLRequest(url: url))
+            return nil
+        }
+        logNav("popup-open", host: url.host)
+        return makePopup(from: webView, configuration: configuration)
+    }
+
+    /// Builds the contained in-app popup.
+    ///
+    /// Pin the opener's data store explicitly. On iOS 15/16 the manager
+    /// closes and retires its popups before changing the shared cookie jar.
+    /// The popup inherits the opener's desktop user agent and delegates,
+    /// and WebViewManager presents it full screen from ContentView — it
+    /// exists only while it is visible.
+    private func makePopup(from opener: WKWebView, configuration: WKWebViewConfiguration) -> WKWebView {
+        configuration.websiteDataStore = opener.configuration.websiteDataStore
+        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        let popup = WKWebView(frame: .zero, configuration: configuration)
+        popup.customUserAgent = opener.customUserAgent
+        popup.navigationDelegate = self
+        popup.uiDelegate = self
+        popups.add(popup)
+        WebViewManager.shared.presentPopup(popup, opener: opener)
+        return popup
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        // window.close() from inside the popup (the auth page closing
+        // itself, or the opener closing it): drop it. No reload — a
+        // finished login already closed it via the muse.ai redirect, and
+        // a login the user abandoned needs no reload.
+        guard popups.contains(webView) else { return }
+        popups.remove(webView)
+        Task { @MainActor in
+            WebViewManager.shared.dismissPopup(webView)
+        }
+    }
+
+    // MARK: - Downloads
+
+    /// A response WebKit cannot display (ZIP, most attachments), or one
+    /// the server marks Content-Disposition: attachment, becomes a
+    /// WKDownload instead of a dead navigation. This is the path a
+    /// chat attachment tap takes once the action policy lets it load.
+    ///
+    /// A main-frame photo/video response in the account view downloads
+    /// too, even though WebKit CAN display it: tapping a PNG/MP4 link
+    /// (or a blob: attachment whose download attribute WebKit did not
+    /// flag) used to just show/play it inline, leaving no file in
+    /// Files or Photos. In-page images/video, the lightbox, quota and
+    /// group-chat fetches are subresource loads and never reach this
+    /// policy. The login popup is exempt — nothing there is a file the
+    /// user asked to save, and its flow must not be diverted.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let disposition = (navigationResponse.response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+        if !navigationResponse.canShowMIMEType || disposition.contains("attachment") {
+            logNav("download-response", host: navigationResponse.response.url?.host)
+            decisionHandler(.download)
+            return
+        }
+        if navigationResponse.isForMainFrame,
+           !isPopup(webView),
+           Self.mediaKind(forMIMEType: navigationResponse.response.mimeType) != nil {
+            logNav("download-media-response", host: navigationResponse.response.url?.host)
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    /// Destination: the app's Documents folder (visible in Files via
+    /// UIFileSharingEnabled), suggested filename sanitised, collisions
+    /// suffixed "name (2).ext" instead of overwriting.
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        guard let documents else {
+            completionHandler(nil)
+            return
+        }
+        var name = suggestedFilename
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty || name == "." || name == ".." { name = "download" }
+        // Blob downloads are often suggested extensionless; without
+        // the real extension Photos refuses the file at add time.
+        name = Self.correctedFilename(name, mimeType: response.mimeType)
+        var destination = documents.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: destination.path) {
+            let ext = destination.pathExtension
+            let base = destination.deletingPathExtension().lastPathComponent
+            var counter = 2
+            repeat {
+                let candidate = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
+                destination = documents.appendingPathComponent(candidate)
+                counter += 1
+            } while FileManager.default.fileExists(atPath: destination.path)
+        }
+        let key = ObjectIdentifier(download)
+        downloadNames[key] = destination.lastPathComponent
+        let fileName = destination.lastPathComponent
+        downloadProgress[key] = download.progress.observe(\.fractionCompleted) { progress, _ in
+            let fraction = progress.fractionCompleted
+            Task { @MainActor in
+                WebViewManager.shared.downloadDidProgress(name: fileName, fraction: fraction)
+            }
+        }
+        Task { @MainActor in
+            WebViewManager.shared.downloadDidStart(name: fileName)
+        }
+        completionHandler(destination)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        downloadProgress.removeValue(forKey: key)?.invalidate()
+        let name = downloadNames.removeValue(forKey: key) ?? "download"
+        // The destination URL is not handed back here; rebuild it from
+        // the name we chose in decideDestinationUsing.
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        Task { @MainActor in
+            if let documents {
+                WebViewManager.shared.downloadDidFinish(
+                    fileURL: documents.appendingPathComponent(name))
+            }
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let key = ObjectIdentifier(download)
+        downloadProgress.removeValue(forKey: key)?.invalidate()
+        let name = downloadNames.removeValue(forKey: key) ?? "download"
+        Task { @MainActor in
+            WebViewManager.shared.downloadDidFail(name: name, error: error)
+        }
+    }
+}
+
+
+/// The auto-approve watcher, identical to Android's
+/// assets/auto-approve.js (keep the two copies in sync): per-account
+/// OFF / Filtered / Full, exact one-time Allow/Approve labels — or
+/// exact publish-action labels ("Post photo", "Publish now", "Share",
+/// "Upload", 发布/上传/分享...) inside a vetted publish-approval card
+/// (paired "Don't post"-style negative, approval wording, publish
+/// context) — on standard approval cards; an ordinary composer
+/// Post/Publish/Share button is never clicked, and "Always allow" is
+/// never clicked in any mode.
+/// Filtered refuses danger cards (payment, sending mail/messages to a
+/// person, delete-purpose cards, passwords/security, ambiguous cards)
+/// but publishing/posting/uploading/scheduling content is not danger,
+/// and a delete/remove word in a publish task description does not
+/// block the card. Full skips the danger check entirely.
+/// The per-chat "A task needs review" bar hides its card behind a
+/// Review sheet; the watcher opens that sheet itself (visible page
+/// included for an ON account), clicks the vetted label inside,
+/// closes the sheet back up, and never reopens a bar whose card was
+/// inspected and left manual while its signature is unchanged. A
+/// hidden page on the muse.ai root uses the Approvals panel, then
+/// the last-chat fallback, so approvals work outside the chat too.
+/// `__MUSE_AUTO_APPROVE_INITIAL__` / `__MUSE_AUTO_APPROVE_FULL__` are
+/// replaced with this account's stored mode.
+enum AutoApproveScript {
+    static func source(enabled: Bool, full: Bool) -> String {
+        template
+            .replacingOccurrences(
+                of: "__MUSE_AUTO_APPROVE_INITIAL__",
+                with: enabled ? "true" : "false")
+            .replacingOccurrences(
+                of: "__MUSE_AUTO_APPROVE_FULL__",
+                with: enabled && full ? "true" : "false")
+    }
+
+    private static let template: String = #"""
+// Auto-approve watcher, per-account opt-in (default OFF), three modes:
+// OFF / Filtered / Full. Native code replaces the two placeholders with
+// this account's setting and can flip window.__museAutoApprove /
+// window.__museAutoApproveFull live when the user changes the mode.
+// Identical script on iOS (embedded in WebViewManager.swift) and
+// Android (assets/auto-approve.js); keep the two copies in sync.
+// zh-TW approval/safety terms ported from upstream 9a75603 (desktop
+// v2.3): exact one-time labels only — 始終允許/總是允許/一律允許 are
+// detection/manual labels, never clickable, like "Always allow".
+(() => {
+  try {
+    if (location.protocol !== 'https:') return;
+    if (window !== window.top) return;
+    const host = (location.hostname || '').toLowerCase();
+    if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return;
+    if (window.__museAutoApproveInstalled) {
+      window.__museAutoApprove = __MUSE_AUTO_APPROVE_INITIAL__;
+      window.__museAutoApproveFull = __MUSE_AUTO_APPROVE_FULL__;
+      return;
+    }
+    window.__museAutoApproveInstalled = true;
+    window.__museAutoApprove = __MUSE_AUTO_APPROVE_INITIAL__;
+    window.__museAutoApproveFull = __MUSE_AUTO_APPROVE_FULL__;
+    // The click rule is deliberately narrow — when in doubt, do nothing
+    // and let the human decide. Both modes:
+    // - muse.ai top frame only;
+    // - the button label is exactly a one-time "Allow" / "Approve", or
+    //   exactly a publish action ("Post photo", "Post carousel",
+    //   "Publish now", "Share", "Upload", 发布/发帖/上传/分享, 發布/發文/上傳...) or an
+    //   archive action ("Archive", "Archive items", 归档/封存...) on a
+    //   card that clearly asks approval for that action (paired
+    //   "Don't post"/"Don't archive"-style negative, approval wording,
+    //   action context in the card text beyond the buttons themselves
+    //   — see vetApprovalScope). Archive is reversible (unarchive),
+    //   so it is Filtered-eligible like publishing; any actual delete
+    //   wording on the card still blocks Filtered (see isDanger).
+    //   An ordinary Post/Publish/Share button in a composer or page UI
+    //   has none of that pairing and is never clicked, and neither is
+    //   "Send". Never "Always allow" — a permanent grant is never
+    //   auto-clicked, not even in Full — and never "Confirm",
+    //   "Continue", "Authorize"...;
+    // - it sits in a standard approval scope (dialog / permission /
+    //   approval card, a "Needs review" sheet, or a small inline
+    //   tool-approval card anywhere in the document, portals included)
+    //   that also offers a Deny/Reject/Cancel button and reads like an
+    //   approval request;
+    // - the card contains no form fields (nothing to type into);
+    // - rate caps: per-button cooldown plus at most 12 clicks/minute;
+    // - every click is queued in __museAutoApproveLog as {at, label}
+    //   only — never card text — for the native audit log to drain.
+    // Filtered additionally refuses danger cards (see isDanger below):
+    // payment/purchase, passwords/credentials/security, sign-out,
+    // invites, sharing with people, sending email/messages to a person,
+    // destructive shell commands, currency amounts, and cards whose
+    // MAIN purpose is deleting. Publishing / posting / uploading /
+    // scheduling content is NOT danger, and a delete/remove word in the
+    // task description does not block a publish/upload card (the
+    // WoopSocial media-upload card that says "then remove the content
+    // folder" is exactly that case).
+    // Full skips the danger check entirely: every standard one-time
+    // Allow/Approve (or vetted publish-action) card is clicked
+    // whatever the task — payment,
+    // deleting and password cards included. The user picks Full
+    // explicitly per account, with a warning; it is never the default
+    // and an account that was simply ON before modes existed stays
+    // Filtered.
+    // Native code sets window.__museAutoApproveHidden = true only for a
+    // page the user is NOT looking at (hidden watcher web view /
+    // background service). Only then may the watcher open the global
+    // Approvals panel / "Needs review" entry itself when no card is on
+    // screen yet, or fall back from the muse.ai root (where the
+    // per-chat Review bar may not exist) to the account's last chat.
+    // A page on screen is never navigated or rearranged.
+    // The per-chat "A task needs review" bar above the composer hides
+    // its approval card behind a Review sheet: for an ON account the
+    // watcher clicks that exact "Review" button itself (visible page
+    // included — the user opted this account in), then clicks the
+    // vetted Allow / publish label inside the sheet on a later tick
+    // under the same Filtered/Full rules, and closes the sheet again
+    // when it stays open. A card Filtered leaves manual (payment,
+    // password, pure delete, send-to-a-person, "Always allow", ...)
+    // is fingerprinted, the sheet is closed back, and the same bar is
+    // not reopened while its signature is unchanged — the human is
+    // not nagged with a sheet that flashes open every tick. Opening
+    // anything (Review sheet, Approvals panel, last-chat fallback)
+    // shares one 15s cooldown, so the openers never double-fire.
+    // Outside-the-chat routes (the panel row is the one that used to
+    // dead-end: the Approvals panel lists tasks whose row button is
+    // a bare "Review" with no "needs review" wording next to it, and
+    // the old scan closed the panel it had just opened instead of
+    // clicking that row): panel -> row Review -> sheet card; a panel
+    // that opens twice with nothing actionable in it is treated as
+    // dead for 10 minutes and the watcher falls back to the last
+    // chat instead of reopening it forever; a hidden page left on a
+    // non-chat page (Settings/Spaces/Library) returns to root; and
+    // a hidden page is reloaded at most every 2 minutes (never with
+    // a card/bar/manual sheet/draft on it), because a hidden
+    // webview's live updates can be throttled and its DOM goes
+    // stale — the new task simply never appears on it.
+    const HARD_DANGER_RE = /注销|註銷|退出登录|退出登入|登出|退出账户|退出帳戶|确认退出|確認登出|支付|付款|购买|購買|订阅|訂閱|充值|儲值|转账|轉帳|密码|密碼|更改邮箱|更改信箱|邀请|邀請|停用|封禁|删除账号|刪除帳號|永久删除|永久刪除|额度恢复后自动生成|額度恢復後自動產生|格式化|覆盖|覆寫|\bformat\b|\boverwrite\b|\blog ?out\b|\bsign ?out\b|\bdeactivate\b|\bpassword\b|\bpasscode\b|\bcredential|\bapi[ _-]?key\b|\bsecret\b|\baccess token\b|\btwo-factor\b|\b2fa\b|security settings|change (?:your )?email|\bpayment\b|\bpay now\b|\bpurchase\b|\bbuy\b|\bcheckout\b|\bbilling\b|\bsubscribe\b|\bsubscription\b|\bcharge\b|\bbank\b|credit card|debit card|send money|transfer money|\binvite\b|share with|\brm\s+-|\bsudo\b|\bmkfs\b|\bdd\s+if=|[$€£¥]|\bRp\.?\s?\d|\b\d+(?:\.\d+)?\s?(?:usd|eur|idr)\b/i;
+    // Sending to a PERSON stays manual in Filtered, even inside a
+    // publish task description.
+    const SEND_PERSON_RE = /发送邮件|發送郵件|傳送郵件|傳送電子郵件|发送消息|發送訊息|傳送訊息|共享给.{0,12}(?:好友|联系人|聯絡人|同事|家人|对方|對方)|共享給.{0,12}(?:好友|聯絡人|同事|家人|對方)|发送给.{0,12}(?:好友|联系人|聯絡人|同事|家人|对方|對方)|傳送給.{0,12}(?:好友|聯絡人|同事|家人|對方)|网络邀请|網路邀請|好友邀请|好友邀請|对外共享|對外共享|对外发送|對外發送|外部联系人|外部聯絡人|send (?:an? )?(?:email|message|sms|text message|dm|direct message)\b|\bemail to\b|\bmessage to\b|\bdirect message\b/i;
+    // Messaging platforms: a card about them is manual unless it is
+    // publishing/posting content there (channel post etc.).
+    const PLATFORM_SEND_RE = /\bwhatsapp\b|\btelegram\b/i;
+    const DELETE_RE = /删除|刪除|移除|清空|清除|重置|重設|销毁|銷毀|\bdelete\b|\bremove\b|\berase\b|\bwipe\b|\btrash\b|\bpurge\b|\bdestroy\b/i;
+    // Content publishing is the job these accounts run; never danger.
+    const PUBLISH_RE = /发布|發布|上传|上傳|帖子|貼文|发帖|發文|\bpublish(?:ing|ed)?\b|\bpost(?:ing|ed)?\b|\bposts\b|\bupload(?:ing|ed|s)?\b|\bschedul(?:e|ing|ed)\b|media[_ ]uploads?|posts[_ ]create/i;
+    // Publish-action approval cards ("Allow Strider to post this photo
+    // on Instagram?" [Post photo] [Don't post]) label the affirmative
+    // with the action, not "Allow". A publish label is only clickable
+    // when the card text AROUND the buttons (button-label lines are
+    // stripped before testing, so a button can never supply its own
+    // justification) is publish/post/share/upload context — PUBLISH_RE
+    // above deliberately stays share-free for the danger check, so
+    // this context test has its own regex including share/分享.
+    const PUBLISH_CONTEXT_RE = /发布|發布|发帖|發文|上传|上傳|分享|帖子|貼文|\bpublish(?:ing|ed)?\b|\bpost(?:ing|ed|s)?\b|\bupload(?:ing|ed|s)?\b|\bshar(?:e|ing|ed)\b/i;
+    const ALLOW_TO_PUBLISH_RE = /\ballow\s+.{0,40}?\bto\s+(?:post|publish|share|upload)\b/i;
+    // Archive-action cards ("Allow X to archive these items?"
+    // [Archive Items] [Don't archive]) get the same treatment with
+    // archive context. The prompt is stricter than publish: mere
+    // archive-question phrasing ("Archive this post?", 确认归档)
+    // does NOT qualify, so a regular in-app archive confirmation
+    // dialog (Archive/Cancel, no approval wording) stays manual.
+    const ARCHIVE_CONTEXT_RE = /归档|封存|\barchiv(?:e|es|ed|ing)\b/i;
+    const ARCHIVE_PROMPT_RE = /授权|授權|审批|審批|核可|权限|權限|批准|请求允许|請求允許|請求核可|请求执行|請求執行|(?:允许|允許|核可)[^，。！？]{0,24}(?:归档|封存)|需要你的允许|需要您的允许|需要你的允許|需要您的允許|需要你的核可|需要您的核可|等待确认|等待確認|等待核可|待确认|待確認|待批准|待核可|是否(?:允许|允許|批准|核可|授权|授權|同意)|要允许|要允許|要核可|你的助手想要|你的助理想要|助手想要|助理想要|approve|approval|authorize|permission|needs review|pending approval|wants to|would like to|needs approval|waiting for (?:your )?(?:approval|confirmation)|allow\s+.{0,32}\bto\b/i;
+    // A card whose main purpose is deleting: the request itself says
+    // "allow X to delete/remove ...", or the MCP tool name is a delete
+    // tool (files_delete, delete_file, ...). A delete word buried in a
+    // publish/upload task description matches neither.
+    const DELETE_PRIMARY_RE = /\ballow\s+.{0,40}?\bto\s+(?:delete|remove|erase|wipe|trash|purge|destroy)\b|(?:^|[\s:：])(?:delete|remove|erase|wipe|trash|purge)_[a-z]|[a-z]_(?:delete|remove|erase|wipe|trash|purge)(?:\b|_)/i;
+    const PROMPT_RE = /授权|授權|审批|審批|核可|权限|權限|批准|请求允许|請求允許|請求核可|请求执行|請求執行|需要你的允许|需要您的允许|需要你的允許|需要您的允許|需要你的核可|需要您的核可|需要确认|需要確認|需要核可|等待确认|等待確認|等待核可|待确认|待確認|待批准|待核可|是否(?:允许|允許|批准|核可|授权|授權|同意|继续|繼續|运行|運行|执行|執行)|要允许|要允許|要核可|(?:允许|允許|核可)\s*muse|(?:允许|允許|核可).{0,24}(?:打开|開啟|连接|連線|連結|访问|存取|造訪|执行|執行|运行|運行|读取|讀取|写入|寫入|调用|呼叫|发送|發送|傳送|创建|建立|修改|使用)|直接连接|直接連線|始终允许|始終允許|总是允许|總是允許|一律允許|全部允许|全部允許|运行命令|運行指令|执行命令|執行命令|執行指令|调用工具|呼叫工具|你的助手想要|你的助理想要|助手想要|助理想要|访问网站|存取網站|造訪網站|打开网站|開啟網站|允许访问|允許存取|浏览网页|瀏覽網頁|approve|approval|authorize|permission|needs review|pending approval|wants to|would like to|needs approval|waiting for (?:your )?(?:approval|confirmation)|confirm|allow\s+.{0,32}\bto\b/i;
+    // Publish cards use a stricter prompt: bare "confirm" does not
+    // qualify, so a regular "Confirm share?" dialog stays manual.
+    const PUBLISH_PROMPT_RE = /授权|授權|审批|審批|核可|权限|權限|批准|请求允许|請求允許|請求核可|请求执行|請求執行|(?:允许|允許|核可)[^，。！？]{0,24}(?:发布|發布|发帖|發文|上传|上傳|分享)|需要你的允许|需要您的允许|需要你的允許|需要您的允許|需要你的核可|需要您的核可|(?:需要确认|需要確認|需要核可)(?:发布|發布|分享|上传|上傳|发帖|發文)|等待确认|等待確認|等待核可|待确认|待確認|待批准|待核可|是否(?:允许|允許|批准|核可|授权|授權|同意|继续|繼續|发布|發布|分享|上传|上傳|发帖|發文)|(?:确认|確認)(?:发布|發布|分享|上传|上傳|发帖|發文)|要允许|要允許|要核可|你的助手想要|你的助理想要|助手想要|助理想要|approve|approval|authorize|permission|needs review|pending approval|wants to|would like to|needs approval|waiting for (?:your )?(?:approval|confirmation)|allow\s+.{0,32}\bto\b/i;
+    // Clickable labels, exact match only: one-time allow/approve, plus
+    // publish actions (clickable ONLY inside a vetted publish-approval
+    // card, see vetApprovalScope). "Always allow" is absent on purpose
+    // and stays manual in Full too; "Send" is absent too.
+    const SINGLE_APPROVE_BTN_RE = /^(?:allow|allow once|allow this time|approve|approve once|允许|允許|允许一次|允許一次|仅允许一次|僅允許一次|本次允许|本次允許|本次核可|批准|核可)$/i;
+    // Closed verb x noun set, exact match: Post/Publish/Share/Upload
+    // + carousel/story/reel/thread/tweet/photo(s)/video(s)/image(s),
+    // plus the bare/now forms and Mandarin equivalents. No substring
+    // or platform-suffix forms ("Post to Instagram" stays manual).
+    const PUBLISH_BTN_RE = /^(?:post|post now|publish|publish now|publish post|share|share now|upload|upload now|(?:post|publish|share|upload) (?:carousel|story|reel|thread|tweet|photo|photos|video|videos|image|images)|发布|發布|立即发布|立即發布|发帖|發文|上传|上傳|分享|(?:发布|發布|上传|上傳|分享)(?:轮播图|輪播圖|轮播|輪播|快拍|限時動態|故事|短视频|短影片|推文|图片|圖片|照片|视频|影片)|发(?:推文|快拍|轮播图)|發(?:推文|限時動態|輪播圖))$/i;
+    // Archive labels, exact match only, clickable ONLY inside a
+    // vetted archive-approval card (see vetApprovalScope); a bare
+    // Archive button in the regular UI never qualifies.
+    const ARCHIVE_BTN_RE = /^(?:archive(?: (?:item|items|post|posts|photo|photos|video|videos|story|stories|reel|reels|carousel|thread|tweet|image|images|media))?|(?:归档|封存)(?:帖子|貼文|图片|圖片|照片|视频|影片|项目|項目|内容|內容|快拍|限時動態|短视频|短影片|轮播图|輪播圖)?)$/i;
+    // Detection-only labels (pending-approval badge): broader on purpose.
+    // Nothing in this list is ever auto-clicked unless it also matches
+    // SINGLE_APPROVE_BTN_RE above (publish labels are detected via
+    // PUBLISH_BTN_RE + publish context instead, never via this list).
+    const APPROVE_BTN_RE = /^(?:(?:允许|允許|本次允许|本次允許|本次核可|仅允许一次|僅允許一次|始终允许|始終允許|总是允许|總是允許|全部允许|全部允許|永久允许|永久允許|永遠允許|一直允许|一直允許|一律允许|一律允許|批准|核可|始终批准|始終核可|總是核可|确认|確認)[^，。！？]{0,18}|同意(?:并继续|並繼續)?|(?:确认|確認)(?:授权|授權|允许|允許|核可)|(?:继续|繼續)(?:执行|執行)|(?:allow|always\s+allow|approve|always\s+approve|authorize|grant|confirm)(?:\s+[\w\s'-]{1,28})?)$/i;
+    // Paired negatives, including the publish-card forms ("Don't post"
+    // and friends). A negative alone never clicks anything; it only
+    // completes the approval-card shape vetApprovalScope requires.
+    const REJECT_BTN_RE = /^(?:拒绝|拒絕|不允许|不允許|不批准|不核可|不同意|跳过|略過|取消|暂不|暫不|以后再说|以後再說|不发布|不發布|不要发布|不要發布|不发帖|不發文|不要发帖|不要發文|不上传|不上傳|不要上传|不要上傳|不分享|不要分享|不归档|不要归档|不封存|不要封存|deny|decline|reject|don['’]t allow|do not allow|don['’]t post|do not post|don['’]t publish|do not publish|don['’]t share|do not share|don['’]t upload|do not upload|don['’]t archive|do not archive|keep|keep item|keep items|keep post|keep posts|not now|cancel|never)$/i;
+    const clickedAt = new WeakMap();
+    const clickTimes = [];
+    // Shared opener cooldown (Review sheet / Approvals panel /
+    // last-chat fallback): at most one open per 15s per page.
+    let lastPanelOpenAt = 0;
+    // Sheet/panel WE opened and have not resolved yet:
+    // {kind: 'review'|'panel', sig, at, clickedAt}. A sheet the user
+    // opened themselves is never closed by the watcher.
+    let weOpened = null;
+    // Bar/panel signatures whose card was inspected and left manual
+    // (or whose sheet was empty): do not reopen while the signature
+    // (bar text incl. any task count, panel label/badge, path) and
+    // the mode are unchanged. Cleared when the bar disappears (card
+    // resolved -> a later identical bar is a new card), when the
+    // signature changes (another task arrived), or on a mode flip.
+    let suppressedReviewSig = null;
+    let suppressedPanelSig = null;
+    let suppressedFull = null;
+    // Suppression is TIME-BOUNDED, like desktop (5-minute manual
+    // suppress, then one recheck). It used to last while the bar
+    // signature was unchanged — on a hidden iOS page whose sheet
+    // rendered slowly (or not at all while occluded), one empty
+    // sheet suppressed that task forever and outside-chat
+    // auto-approve silently died until the user opened the chat.
+    let suppressedReviewUntil = 0;
+    let suppressedPanelUntil = 0;
+    const MANUAL_SUPPRESS_MS = 300000;
+    const EMPTY_SHEET_SUPPRESS_MS = 60000;
+    // Fingerprints (hash only, never card text) of manual cards
+    // already inspected, so the same card is recognised if its
+    // sheet is seen again.
+    const manualFingerprints = new Set();
+    let lastSeenFull = null;
+    let lastChatNavAt = 0;
+    let rootNoPanelSince = 0;
+    let noEntrySince = 0;
+    let lastRootNavAt = 0;
+    // Approvals panel opened but nothing actionable rendered in it:
+    // after 2 such misses the panel route is dead for 10 minutes and
+    // the last-chat fallback takes over (see maybeOpenLastChat).
+    let panelMisses = 0;
+    let panelDeadUntil = 0;
+    // Hidden-page freshness: when this page became hidden (native
+    // flag) and when it was last reloaded for staleness.
+    let hiddenSince = 0;
+    let lastHiddenRefreshAt = 0;
+    const getLbl = (b) => ((b.innerText || b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+    // Publish context in the card text with button-label lines removed:
+    // "Allow X to post this photo on Instagram?" qualifies from its
+    // title, while a bare composer whose only publish words are its
+    // own Post/Cancel buttons does not.
+    const cardContext = (txt, btns) => {
+      const labels = new Set((btns || []).map((b) => getLbl(b).toLowerCase()));
+      return txt.split(/\n+/).map((line) => line.trim())
+        .filter((line) => line && !labels.has(line.toLowerCase())).join('\n');
+    };
+    const hasPublishContext = (txt, btns) => {
+      const ctx = cardContext(txt, btns);
+      return PUBLISH_CONTEXT_RE.test(ctx) || ALLOW_TO_PUBLISH_RE.test(ctx);
+    };
+    const hasArchiveContext = (txt, btns) => ARCHIVE_CONTEXT_RE.test(cardContext(txt, btns));
+    const isDanger = (txt, kind) => {
+      // Full mode: no danger check at all (the exact-label, scope,
+      // no-form, cooldown and rate-cap rules still apply).
+      if (window.__museAutoApproveFull === true) return false;
+      const extra = window.__museAutoApproveExtraDanger || '';
+      if (extra && extra.split(/[,，\n]+/).map((w) => w.trim()).filter(Boolean)
+          .some((w) => txt.toLowerCase().includes(w.toLowerCase()))) return true;
+      if (HARD_DANGER_RE.test(txt)) return true;
+      if (SEND_PERSON_RE.test(txt)) return true;
+      if (kind === 'archive') {
+        // Archiving hides content but is reversible (unarchive), so
+        // it is Filtered-eligible like publishing, and a remove/移除
+        // mention ("removed from your profile") is the hide mechanism
+        // itself, not a veto. Any actual delete wording anywhere on
+        // the card still blocks Filtered: pure-delete stays manual,
+        // and an archive card that also deletes is not auto-clicked.
+        if (/删除|刪除|清空|永久删除|永久刪除|删除所有|刪除所有|\bdelete[ds]?\b|\berase[ds]?\b|\bwipe[ds]?\b|\bpurge[ds]?\b|\bdestroy(?:s|ed)?\b|\btrash(?:es|ed)?\b/i.test(txt)) return true;
+        if (PLATFORM_SEND_RE.test(txt)) return true;
+        return false;
+      }
+      const publishing = PUBLISH_RE.test(txt);
+      if (PLATFORM_SEND_RE.test(txt) && !publishing) return true;
+      if (DELETE_RE.test(txt)) {
+        if (DELETE_PRIMARY_RE.test(txt)) return true;
+        // Delete word in the headline request (first sentence) with no
+        // publish/upload in that same headline: deleting is the job.
+        const head = txt.split(/[.!?。！？\n]/)[0].slice(0, 220);
+        if (DELETE_RE.test(head) && !PUBLISH_RE.test(head)) return true;
+        // Otherwise a delete/remove mention inside a publish/upload
+        // task description does not block the card; with no publish
+        // context at all it stays manual, as before.
+        if (!publishing) return true;
+      }
+      return false;
+    };
+    const isNotHidden = (el) => {
+      if (!el || !el.isConnected) return false;
+      try {
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      } catch (_) {}
+      return true;
+    };
+    // A detached / occluded watcher webview can have NO layout at
+    // all (innerWidth 0, every rect 0x0): the geometry checks then
+    // waive instead of vetoing every button on the page — style
+    // visibility (display/visibility/opacity) is still enforced by
+    // isNotHidden, and every label/scope/danger rule still applies.
+    const hasLayout = () => {
+      try { return (window.innerWidth || 0) >= 100 && (window.innerHeight || 0) >= 100; }
+      catch (_) { return true; }
+    };
+    const isClickable = (b) => {
+      if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true' || !isNotHidden(b)) return false;
+      if (!hasLayout()) return true;
+      const r = b.getBoundingClientRect();
+      return r.width >= 20 && r.height >= 14;
+    };
+    // Entry buttons (Review row/bar, Approvals panel entry) can be
+    // small icon buttons in a collapsed sidebar; they only OPEN a
+    // sheet/panel whose card is then vetted by the strict rules
+    // above, so their geometry bar is lower. A 0x0 rect on a laid
+    // out page is still a hidden duplicate and stays excluded.
+    const isEntryClickable = (b) => {
+      if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true' || !isNotHidden(b)) return false;
+      if (!hasLayout()) return true;
+      const r = b.getBoundingClientRect();
+      return r.width >= 8 && r.height >= 8;
+    };
+    // One approval scope -> the single vetted button, or null.
+    const vetApprovalScope = (box, maxText) => {
+      const txt = (box.innerText || box.textContent || '').trim();
+      if (!txt || txt.length > maxText) return null;
+      // A card with fields is a form (credentials, amounts, recipients),
+      // never a plain tool approval — in Full mode too.
+      if (box.querySelector('input, textarea, select, [contenteditable="true"]')) return null;
+      const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isClickable);
+      if (btns.length < 2 || btns.length > 8) return null;
+      if (!btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) return null;
+      const singles = btns.filter((b) => SINGLE_APPROVE_BTN_RE.test(getLbl(b)));
+      const publishes = btns.filter((b) => PUBLISH_BTN_RE.test(getLbl(b)));
+      const archives = btns.filter((b) => ARCHIVE_BTN_RE.test(getLbl(b)));
+      // Exactly one affirmative in total: Allow/Approve XOR one publish
+      // action XOR one archive action. Two affirmatives (Allow + Post
+      // photo, Post + Share, Archive + Allow...) are ambiguous and
+      // stay manual.
+      if (singles.length + publishes.length + archives.length !== 1) return null;
+      // An Allow/Approve card whose request is archiving gets the same
+      // Filtered danger rules as an Archive-labelled card, so the
+      // label form is never stricter/looser than the Allow form.
+      const kind = publishes.length === 1 ? 'publish' : archives.length === 1 ? 'archive'
+        : (ARCHIVE_CONTEXT_RE.test(txt) && /\ballow\s+.{0,40}?\bto\s+archive\b/i.test(txt) ? 'archive' : 'single');
+      if (isDanger(txt, kind)) return null;
+      // A publish label additionally needs BOTH approval wording and
+      // publish context in the card text around the buttons — not in
+      // button labels, so an unrelated "Approvals" nav button caught
+      // in a wide ancestor scope can never turn a composer Post/Cancel
+      // pair into an approval card. (Paired negative + no form fields
+      // were already required above for every card.)
+      if (publishes.length === 1) {
+        const ctx = cardContext(txt, btns);
+        if (!PUBLISH_PROMPT_RE.test(ctx)) return null;
+        if (!PUBLISH_CONTEXT_RE.test(ctx) && !ALLOW_TO_PUBLISH_RE.test(ctx)) return null;
+      } else if (archives.length === 1) {
+        // Same guards as publish: approval wording AND archive
+        // context in the card text around the buttons (paired
+        // negative + no form fields were required above), so a bare
+        // Archive/Cancel pair in the regular UI never qualifies.
+        const ctx = cardContext(txt, btns);
+        if (!ARCHIVE_PROMPT_RE.test(ctx)) return null;
+        if (!ARCHIVE_CONTEXT_RE.test(ctx)) return null;
+      } else if (!PROMPT_RE.test(txt)) return null;
+      return singles[0] || publishes[0] || archives[0];
+    };
+    const findApprovalTarget = () => {
+      const host = (location.hostname || '').toLowerCase();
+      if (location.protocol !== 'https:' || window !== window.top) return null;
+      if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return null;
+      const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
+      for (const box of scopes) {
+        const r = box.getBoundingClientRect();
+        if (hasLayout() && (r.width < 120 || r.height < 40)) continue;
+        if (!isNotHidden(box)) continue;
+        const hit = vetApprovalScope(box, 2500);
+        if (hit) return hit;
+      }
+      // Inline tool-approval card or "Needs review" sheet: start from an
+      // exact one-time Allow/Approve (or publish-action) button
+      // anywhere in the document
+      // (chat stream, global Approvals panel, portal sheet at the end
+      // of body — the old scan only looked inside <main>, so a sheet
+      // rendered outside it was never even seen) and walk up to the
+      // smallest ancestor that also holds a reject button. The ancestor
+      // must still pass every vetting rule above, text cap included, so
+      // a whole message quoting an approval can never qualify.
+      const affirmatives = Array.from(document.querySelectorAll('button, [role="button"]'))
+        .filter((b) => isClickable(b)
+          && (SINGLE_APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b))));
+      for (const btn of affirmatives) {
+        let parent = btn.parentElement;
+        for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
+          const hit = vetApprovalScope(parent, 2500);
+          if (hit === btn) return btn;
+          if (hit) break;
+          parent = parent.parentElement;
+        }
+      }
+      return null;
+    };
+    const normText = (t) => (t || '').replace(/\s+/g, ' ').trim();
+    // "A task needs review" / "2 tasks need review" bar (and the same
+    // row inside the Approvals panel): an exact "Review" button whose
+    // nearby container says a task needs review. The container must
+    // be small and hold no Allow/Deny pair — that would be the sheet
+    // itself, not the bar. A bare "Review" button elsewhere in the
+    // UI (no needs-review context) never qualifies.
+    const NEEDS_REVIEW_RE = /\bneeds? (?:your )?review\b|\bwaiting for (?:your )?(?:review|approval|confirmation)\b|\bawaiting (?:your )?(?:review|approval)\b|\bpending (?:approval|review)\b|\breview (?:needed|required)\b|需要审核|需要審核|待审核|待審核|等待确认|等待確認|待确认|待確認|待核可/i;
+    const entryLabelsOf = (el) => [el.getAttribute('aria-label') || '', el.getAttribute('title') || '', getLbl(el)]
+      .map((x) => (x + '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const REVIEW_BAR_LABEL_RE = /^(?:a task|this task|task) needs (?:your )?review(?:\s*\(?\d+\)?)?$/i;
+    const findReviewBar = () => {
+      const btns = Array.from(document.querySelectorAll('button, [role="button"]'))
+        .filter((b) => isEntryClickable(b)
+          && entryLabelsOf(b).some((l) => /^review(?:\s*\(?\d+\)?)?$/i.test(l)
+            || REVIEW_BAR_LABEL_RE.test(l)));
+      for (const btn of btns) {
+        // The bar button itself can carry the whole label
+        // ("A task needs review") with no separate Review text —
+        // desktop matches this, mobile used to miss it entirely.
+        if (entryLabelsOf(btn).some((l) => REVIEW_BAR_LABEL_RE.test(l))) {
+          const sig = (location.pathname || '/') + '|'
+            + entryLabelsOf(btn).join(' ').toLowerCase();
+          return { btn, sig };
+        }
+        let parent = btn.parentElement;
+        for (let depth = 0; depth < 6 && parent && parent !== document.body; depth++) {
+          const txt = normText(parent.innerText || parent.textContent || '');
+          if (txt.length > 600) break;
+          // Context: the chat bar says a task needs review; a row
+          // inside the Approvals panel / a sheet we opened may say
+          // nothing of the sort (the panel title carries it, the
+          // row is just the task) — being inside that panel, in a
+          // small row with no Allow/Deny pair, is context enough.
+          // A bare Review elsewhere in the UI still never qualifies.
+          if (NEEDS_REVIEW_RE.test(txt) || isInSheet(parent)
+              || (weOpened && weOpened.kind === 'panel')) {
+            const inner = Array.from(parent.querySelectorAll('button, [role="button"]'))
+              .filter(isClickable);
+            const hasPair = inner.some((b) => SINGLE_APPROVE_BTN_RE.test(getLbl(b))
+                || REJECT_BTN_RE.test(getLbl(b)));
+            if (!hasPair) {
+              // Signature: path + bar text (task title / count
+              // included, the Review label itself stripped). A new
+              // task changes the count or title; the same pending
+              // manual card keeps the same signature.
+              const sig = (location.pathname || '/') + '|'
+                + txt.toLowerCase().replace(/\breview\b/g, '').replace(/\s+/g, ' ').trim();
+              return { btn, sig };
+            }
+          }
+          parent = parent.parentElement;
+        }
+      }
+      return null;
+    };
+    // Fingerprint of an approval card: hash of its context text
+    // (button-label lines stripped) plus its affirmative/reject
+    // labels. Hash only — card text is never stored or logged.
+    const cardFingerprint = (txt, btns) => {
+      const labels = btns.map((b) => getLbl(b).toLowerCase()).sort().join(',');
+      const raw = normText(cardContext(txt, btns)).toLowerCase().slice(0, 240) + '|' + labels;
+      let h = 5381;
+      for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
+      return h.toString(16) + ':' + raw.length;
+    };
+    // Approval cards that are present but NOT vetted for clicking in
+    // the current mode: Filtered danger cards, "Always allow"-only
+    // cards, forms, ambiguous cards. Recognising them is what stops
+    // the Review sheet / Approvals panel being reopened for a card
+    // the human has to decide. A vetted card is never in this list.
+    const findManualCards = () => {
+      const cards = [];
+      const seen = new Set();
+      const affirmatives = Array.from(document.querySelectorAll('button, [role="button"]'))
+        .filter((b) => isClickable(b)
+          && (APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b))
+            || ARCHIVE_BTN_RE.test(getLbl(b))));
+      for (const btn of affirmatives) {
+        let parent = btn.parentElement;
+        for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
+          const txt = (parent.innerText || parent.textContent || '').trim();
+          if (txt.length > 2500) break;
+          const btns = Array.from(parent.querySelectorAll('button, [role="button"]'))
+            .filter(isClickable);
+          if (btns.length >= 2 && btns.length <= 8
+              && btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
+            const lbl = getLbl(btn);
+            const promptOk = ARCHIVE_BTN_RE.test(lbl) ? ARCHIVE_PROMPT_RE.test(txt)
+              : PUBLISH_BTN_RE.test(lbl) ? PUBLISH_PROMPT_RE.test(txt) : PROMPT_RE.test(txt);
+            const ctxOk = PUBLISH_BTN_RE.test(lbl) ? hasPublishContext(txt, btns)
+              : ARCHIVE_BTN_RE.test(lbl) ? hasArchiveContext(txt, btns) : true;
+            if (promptOk && ctxOk) {
+              if (!vetApprovalScope(parent, 2500)) {
+                const fp = cardFingerprint(txt, btns);
+                if (!seen.has(fp)) { seen.add(fp); cards.push({ box: parent, fp }); }
+              }
+              break;
+            }
+          }
+          parent = parent.parentElement;
+        }
+      }
+      return cards;
+    };
+    // The open Review sheet / Approvals panel, if recognisable, and
+    // its unambiguous close button. Only exact Close/Dismiss/× (or
+    // an aria-label starting Close/Dismiss) counts — never Cancel,
+    // which could mean denying the task.
+    const findOpenSheet = () => {
+      const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="sheet" i], [class*="drawer" i], [class*="approval" i], [class*="permission" i]'));
+      let fallback = null;
+      for (const box of scopes) {
+        const r = box.getBoundingClientRect();
+        if (hasLayout() && (r.width < 120 || r.height < 40)) continue;
+        if (!isNotHidden(box)) continue;
+        if (findSheetCloseButton(box)) return box;
+        if (!fallback) fallback = box;
+      }
+      return fallback;
+    };
+    const findSheetCloseButton = (box) => Array.from(
+      box.querySelectorAll('button, [role="button"]')).filter(isClickable).find((b) => {
+        const lbl = getLbl(b);
+        if (/^(?:close|dismiss|×|✕|✖|x)$/i.test(lbl)) return true;
+        const aria = b.getAttribute('aria-label') || '';
+        return /^(?:close|dismiss)\b/i.test(aria)
+          && !SINGLE_APPROVE_BTN_RE.test(lbl) && !REJECT_BTN_RE.test(lbl);
+      }) || null;
+    const closeOpenSheet = () => {
+      const sheet = findOpenSheet();
+      if (!sheet) return false;
+      const btn = findSheetCloseButton(sheet);
+      if (!btn) return false;
+      btn.click();
+      return true;
+    };
+    const isInSheet = (box) => {
+      let el = box;
+      for (let depth = 0; depth < 8 && el && el !== document.body; depth++) {
+        const role = el.getAttribute ? (el.getAttribute('role') || '') : '';
+        const cls = (el.className && typeof el.className === 'string') ? el.className : '';
+        if (role === 'dialog' || role === 'alertdialog'
+            || (el.getAttribute && el.getAttribute('aria-modal') === 'true')
+            || /sheet|drawer|approval|permission|panel/i.test(cls)) return true;
+        el = el.parentElement;
+      }
+      return false;
+    };
+    // Broader read-only detector for sidebar / macOS alerts: detects BOTH dialogs AND inline chat approval cards,
+    // including sensitive/dangerous confirmations and background-hidden WebViews.
+    const hasPendingApproval = () => {
+      if (findApprovalTarget()) return true;
+      const scopes = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="confirm" i], [data-testid*="approval" i], [data-testid*="permission" i]'));
+      for (const box of scopes) {
+        if (!isNotHidden(box)) continue;
+        const txt = (box.innerText || box.textContent || '').trim();
+        if (!txt || txt.length > 3000 || !PROMPT_RE.test(txt)) continue;
+        const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter((b) => !b.disabled && isNotHidden(b));
+        // A waiting publish card counts as pending too (same publish-
+        // context guard as clicking, so a composer Post/Cancel pair in
+        // a dialog-shaped box is not mistaken for an approval).
+          const isApprove = (b) => APPROVE_BTN_RE.test(getLbl(b))
+            || (PUBLISH_BTN_RE.test(getLbl(b)) && hasPublishContext(txt, btns))
+          || (ARCHIVE_BTN_RE.test(getLbl(b)) && hasArchiveContext(txt, btns));
+        if (btns.some(isApprove) && btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
+          return true;
+        }
+      }
+      // Inline approval card fallback inside main chat stream (e.g. tool call Allow/Deny buttons)
+      const mainEl = document.querySelector('main, [role="main"]');
+      if (mainEl) {
+        const approveBtns = Array.from(mainEl.querySelectorAll('button, [role="button"]'))
+          .filter((b) => !b.disabled && isNotHidden(b)
+            && (APPROVE_BTN_RE.test(getLbl(b)) || PUBLISH_BTN_RE.test(getLbl(b)) || ARCHIVE_BTN_RE.test(getLbl(b))));
+        for (const ab of approveBtns) {
+          let parent = ab.parentElement;
+          for (let depth = 0; depth < 4 && parent && parent !== mainEl; depth++) {
+            const siblingBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter((b) => !b.disabled && isNotHidden(b));
+            if (siblingBtns.length <= 8 && siblingBtns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
+              const ctxTxt = (parent.innerText || parent.textContent || '').trim();
+              const abLbl = getLbl(ab);
+              const promptOk = ARCHIVE_BTN_RE.test(abLbl) ? ARCHIVE_PROMPT_RE.test(ctxTxt) : PROMPT_RE.test(ctxTxt);
+              const ctxOk = PUBLISH_BTN_RE.test(abLbl) ? hasPublishContext(ctxTxt, siblingBtns)
+                : ARCHIVE_BTN_RE.test(abLbl) ? hasArchiveContext(ctxTxt, siblingBtns) : true;
+              if (ctxTxt.length > 0 && ctxTxt.length <= 2200 && promptOk && ctxOk) {
+                return true;
+              }
+            }
+            parent = parent.parentElement;
+          }
+        }
+      }
+      // A task waiting behind the Review bar is pending too, even
+      // though its card is not rendered until the sheet opens.
+      if (findReviewBar()) return true;
+      return false;
+    };
+    const openerCooldownOk = (now) => now - lastPanelOpenAt >= 15000;
+    // Re-scan soon after opening a sheet / clicking Allow so the
+    // card is clicked (or a manual sheet closed back) without
+    // waiting for the next interval/native tick.
+    const scheduleRescan = () => {
+      try {
+        setTimeout(() => {
+          try {
+            if (window.__museAutoApprove === true
+                && typeof window.__museScanAutoApprove === 'function') {
+              window.__museScanAutoApprove();
+            }
+          } catch (_) {}
+        }, 700);
+      } catch (_) {}
+    };
+    const manualFpsNow = () => new Set(findManualCards().map((c) => c.fp));
+    const isSuppressed = (sig, suppressedSig, until) => sig !== null && sig === suppressedSig
+      && Date.now() < (until || 0)
+      && suppressedFull === (window.__museAutoApproveFull === true);
+    // Open the Review sheet for the per-chat bar. Visible page
+    // included: the account is ON, and without this the card behind
+    // the sheet is never clicked at all. One open per 15s (shared
+    // cooldown), and never for a bar signature already inspected
+    // and left manual in this mode.
+    const maybeOpenReviewBar = (now) => {
+      const bar = findReviewBar();
+      if (!bar) return false;
+      if (isSuppressed(bar.sig, suppressedReviewSig, suppressedReviewUntil)) return false;
+      if (!openerCooldownOk(now)) return false;
+      lastPanelOpenAt = now;
+      weOpened = { kind: 'review', sig: bar.sig, at: now, clickedAt: 0, manualBefore: manualFpsNow() };
+      bar.btn.click();
+      scheduleRescan();
+      return true;
+    };
+    // Global Approvals / "Needs review" entry, exact-ish labels
+    // (optional count badge) across text/aria-label/title, plus a
+    // data-testid route — the same matcher desktop uses, so
+    // "Approval settings" and friends never match.
+    const PANEL_ENTRY_LABEL_RE = /^(?:open\s+)?(?:(?:pending\s+)?approvals?(?:\s*(?:requests?|queue|panel))?|needs (?:your )?review|waiting for review|pending review|review approvals?|approval requests?|pending approval requests?)(?:\s*\(?\d+\)?|\s*[,·-]?\s*\d+\s+pending(?:\s+approvals?)?)?$/i;
+    const findApprovalsPanelEntry = () => {
+      const cands = Array.from(document.querySelectorAll('button, [role="button"], a, [role="tab"], [role="menuitem"]'))
+        .filter((b) => isEntryClickable(b));
+      return cands.find((b) => {
+        const lbl = getLbl(b);
+        if (/^review(?:\s*\(?\d+\)?)?$/i.test(lbl)) return false;
+        if (SINGLE_APPROVE_BTN_RE.test(lbl) || PUBLISH_BTN_RE.test(lbl) || ARCHIVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl)) return false;
+        const labels = [lbl, b.getAttribute('aria-label') || '', b.getAttribute('title') || '']
+          .map((x) => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
+        if (labels.some((l) => l.length <= 40 && PANEL_ENTRY_LABEL_RE.test(l))) return true;
+        const testid = b.getAttribute('data-testid') || '';
+        return /(?:^|[-_])(?:approvals?|needs[-_]review)(?:$|[-_])/i.test(testid);
+      }) || null;
+    };
+    const panelEntrySig = (target) => (location.pathname || '/') + '|'
+      + getLbl(target).toLowerCase()
+      + '|' + (target.getAttribute('aria-label') || '').toLowerCase();
+    // Hidden watcher page only (native sets __museAutoApproveHidden):
+    // when no vetted card is on screen and no (blocked/manual) card is
+    // already showing, open the global Approvals panel / "Needs review"
+    // entry so the pending card renders. At most once per 15s, and
+    // never on a page the user is looking at. A panel whose card was
+    // inspected and left manual is not reopened while its entry
+    // signature (label incl. badge count) is unchanged.
+    const maybeOpenApprovalsPanel = (now) => {
+      if (window.__museAutoApproveHidden !== true) return false;
+      if (!openerCooldownOk(now)) return false;
+      // No blanket hasPendingApproval() block here: the scan only
+      // reaches the openers when no vetted card and no manual sheet
+      // card is showing, and a pending signal (a suppressed manual
+      // bar, an inline manual card) must not stop the panel from
+      // surfacing the NEXT queued task. A manual card found inside
+      // the panel is fingerprinted and suppresses this entry.
+      if (now < panelDeadUntil) return false;
+      const target = findApprovalsPanelEntry();
+      if (!target) return false;
+      const sig = panelEntrySig(target);
+      if (isSuppressed(sig, suppressedPanelSig, suppressedPanelUntil)) return false;
+      lastPanelOpenAt = now;
+      weOpened = { kind: 'panel', sig, at: now, clickedAt: 0, manualBefore: manualFpsNow() };
+      target.click();
+      scheduleRescan();
+      return true;
+    };
+    // Outside-the-chat fallback, hidden page only: the watcher page
+    // can be sitting on the muse.ai root (never-opened account, or
+    // the Android background service, which loads root on purpose),
+    // where there is no per-chat Review bar. The Approvals panel
+    // above is the first route; only when root has neither a bar
+    // nor a panel entry for a while does the watcher go to the
+    // account's last chat — the URL native last saw on screen when
+    // it provides one (__museAutoApproveLastChatUrl, Android
+    // background service), else the first (most recent) chat link
+    // in the sidebar — where the Review bar flow takes over. At
+    // most once per 5 minutes, never on a visible page, and never
+    // while a manual panel card is suppressed (that card is the
+    // queue head; navigating around it helps nobody).
+    const CHAT_PATH_RE = /^\/(?:chat|c|thread)\/[^/]+/;
+    const maybeOpenLastChat = (now) => {
+      if (window.__museAutoApproveHidden !== true) return false;
+      const path = location.pathname || '/';
+      if (path !== '/' && path !== '/home') { rootNoPanelSince = 0; return false; }
+      // A panel entry that opened twice with nothing actionable in
+      // it (panelDeadUntil) no longer blocks this fallback — that
+      // entry existing was exactly what used to strand the watcher
+      // on root reopening an empty/unrecognised panel forever.
+      const panelEntry = findApprovalsPanelEntry();
+      if (findReviewBar() || (panelEntry && now >= panelDeadUntil)) {
+        rootNoPanelSince = 0; return false;
+      }
+      // A manual panel card suppresses navigation only while the
+      // entry signature (label/badge) is unchanged; a changed
+      // badge is a new task and must not be stranded either.
+      if (panelEntry && isSuppressed(panelEntrySig(panelEntry), suppressedPanelSig, suppressedPanelUntil)) return false;
+      if (!rootNoPanelSince) { rootNoPanelSince = now; return false; }
+      if (now - rootNoPanelSince < 20000) return false;
+      // sessionStorage survives the reload a last-chat navigation
+      // can cause, so a chat that bounces back to root cannot loop
+      // root -> chat -> root. Per-account profile, hash-free value.
+      try {
+        const stored = Number(sessionStorage.getItem('museAaLastChatNavAt')) || 0;
+        if (stored > lastChatNavAt) lastChatNavAt = stored;
+      } catch (_) {}
+      if (now - lastChatNavAt < 300000) return false;
+      if (!openerCooldownOk(now)) return false;
+      let targetUrl = '';
+      const lastChat = window.__museAutoApproveLastChatUrl || '';
+      if (lastChat) {
+        try {
+          const u = new URL(lastChat);
+          const h = (u.hostname || '').toLowerCase();
+          if (u.protocol === 'https:' && (h === 'muse.ai' || h.endsWith('.muse.ai'))
+              && CHAT_PATH_RE.test(u.pathname)) targetUrl = u.href;
+        } catch (_) {}
+      }
+      let link = null;
+      if (!targetUrl) {
+        link = Array.from(document.querySelectorAll('a')).filter(isEntryClickable).find((a) => {
+          try {
+            const u = new URL(a.getAttribute('href') || '', location.href);
+            const h = (u.hostname || '').toLowerCase();
+            return u.protocol === 'https:' && (h === 'muse.ai' || h.endsWith('.muse.ai'))
+              && CHAT_PATH_RE.test(u.pathname);
+          } catch (_) { return false; }
+        }) || null;
+        if (!link) return false;
+      }
+      lastChatNavAt = now;
+      try { sessionStorage.setItem('museAaLastChatNavAt', String(now)); } catch (_) {}
+      lastPanelOpenAt = now;
+      rootNoPanelSince = 0;
+      if (targetUrl) location.assign(targetUrl);
+      else link.click();
+      return true;
+    };
+    // Hidden page left on a non-chat, non-root page (Settings,
+    // Spaces, Library...) whose chrome has no Review bar and no
+    // Approvals entry: return to root, where the panel lives.
+    // Bounded: hidden + ON only, entry/bar absent continuously
+    // 20s, at most once per 5 minutes (sessionStorage survives the
+    // navigation), never with an unsent draft on the page. The
+    // page the user is looking at is never navigated.
+    const maybeReturnToRoot = (now) => {
+      if (window.__museAutoApproveHidden !== true) { noEntrySince = 0; return false; }
+      const path = location.pathname || '/';
+      if (path === '/' || path === '/home' || CHAT_PATH_RE.test(path)) {
+        noEntrySince = 0; return false;
+      }
+      if (findReviewBar() || findApprovalsPanelEntry()) { noEntrySince = 0; return false; }
+      if (!noEntrySince) { noEntrySince = now; return false; }
+      if (now - noEntrySince < 20000) return false;
+      try {
+        const stored = Number(sessionStorage.getItem('museAaRootNavAt')) || 0;
+        if (stored > lastRootNavAt) lastRootNavAt = stored;
+      } catch (_) {}
+      if (now - lastRootNavAt < 300000) return false;
+      if (!openerCooldownOk(now)) return false;
+      const fields = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]'));
+      if (fields.some((f) => ((f.value || f.innerText || f.textContent || '') + '').trim())) return false;
+      lastRootNavAt = now;
+      try { sessionStorage.setItem('museAaRootNavAt', String(now)); } catch (_) {}
+      lastPanelOpenAt = now;
+      noEntrySince = 0;
+      location.assign('https://muse.ai/');
+      return true;
+    };
+    // Stale hidden page: live updates in a hidden/occluded webview
+    // can be throttled, so a task created while the user is on the
+    // dashboard may never render on the watcher page at all.
+    // Reload a page that has been hidden continuously for 2+
+    // minutes, at most every 2 minutes (sessionStorage timestamp,
+    // so the reload itself cannot loop), and only when nothing is
+    // waiting on it: no Review bar, no manual card, no sheet we or
+    // the user opened, no suppressed manual signature, no draft.
+    // A visible page is never reloaded.
+    const maybeRefreshHidden = (now) => {
+      if (window.__museAutoApproveHidden !== true) { hiddenSince = 0; return false; }
+      if (!hiddenSince) { hiddenSince = now; return false; }
+      if (now - hiddenSince < 120000) return false;
+      try {
+        const stored = Number(sessionStorage.getItem('museAaHiddenRefreshAt')) || 0;
+        if (stored > lastHiddenRefreshAt) lastHiddenRefreshAt = stored;
+      } catch (_) {}
+      if (now - lastHiddenRefreshAt < 120000) return false;
+      if (weOpened) return false;
+      if ((suppressedReviewSig !== null && now < suppressedReviewUntil)
+          || (suppressedPanelSig !== null && now < suppressedPanelUntil)) return false;
+      if (findReviewBar() || findManualCards().length || findOpenSheet()) return false;
+      const fields = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]'));
+      if (fields.some((f) => ((f.value || f.innerText || f.textContent || '') + '').trim())) return false;
+      lastHiddenRefreshAt = now;
+      try { sessionStorage.setItem('museAaHiddenRefreshAt', String(now)); } catch (_) {}
+      location.reload();
+      return true;
+    };
+    window.__museFindAuthPrompt = findApprovalTarget;
+    window.__museHasPendingApproval = hasPendingApproval;
+    if (!Array.isArray(window.__museAutoApproveLog)) window.__museAutoApproveLog = [];
+    window.__museAutoApproveDrainLog = () => window.__museAutoApproveLog.splice(0, window.__museAutoApproveLog.length);
+    window.__museScanAutoApprove = () => {
+      if (window.__museAutoApprove !== true) return false;
+      const now = Date.now();
+      if (window.__museAutoApproveHidden !== true) hiddenSince = 0;
+      const full = window.__museAutoApproveFull === true;
+      // A mode flip re-decides manual cards (Filtered -> Full must
+      // open the sheet again; the card may now be clickable).
+      if (lastSeenFull !== null && lastSeenFull !== full) {
+        suppressedReviewSig = null;
+        suppressedPanelSig = null;
+        suppressedFull = null;
+        suppressedReviewUntil = 0;
+        suppressedPanelUntil = 0;
+      }
+      lastSeenFull = full;
+      const btn = findApprovalTarget();
+      if (btn) {
+        const cd = Math.max(1500, Number(window.__museAutoApproveCooldownMs) || 4000);
+        if (now - (clickedAt.get(btn) || 0) < cd) return false;
+        while (clickTimes.length && now - clickTimes[0] > 60000) clickTimes.shift();
+        if (clickTimes.length >= 12) return false;
+        clickedAt.set(btn, now);
+        clickTimes.push(now);
+        const viaReview = !!(weOpened && weOpened.kind === 'review'
+          && now - weOpened.at < 120000);
+        const viaPanel = !!(weOpened && weOpened.kind === 'panel'
+          && now - weOpened.at < 120000);
+        panelMisses = 0;
+        btn.click();
+        if (weOpened) { weOpened.clickedAt = now; scheduleRescan(); }
+        window.__museAutoApproveLog.push({
+          at: now,
+          label: (viaReview ? 'Review: ' : viaPanel ? 'Approvals: ' : '') + getLbl(btn)
+            + (full ? ' (Full)' : ' (Filtered)')
+        });
+        if (window.__museAutoApproveLog.length > 100) window.__museAutoApproveLog.splice(0, window.__museAutoApproveLog.length - 100);
+        return true;
+      }
+      // No vetted card. A manual card inside a sheet/panel decides
+      // what happens next: fingerprint it, close a sheet WE opened
+      // back up (visible page included — do not leave the user
+      // staring at a sheet the watcher opened for a card it will
+      // not click), and suppress reopening the same bar/panel. A
+      // sheet the user opened themselves is left alone; only the
+      // suppression is recorded so it is not reopened after they
+      // close it. An inline manual card with no sheet is simply
+      // left for the human and suppresses nothing.
+      const manual = findManualCards().filter((c) => isInSheet(c.box)
+        || (weOpened && weOpened.manualBefore && !weOpened.manualBefore.has(c.fp)));
+      if (manual.length) {
+        manual.forEach((c) => manualFingerprints.add(c.fp));
+        const bar = findReviewBar();
+        if (weOpened && weOpened.kind === 'review') {
+          suppressedReviewSig = weOpened.sig;
+          suppressedReviewUntil = now + MANUAL_SUPPRESS_MS;
+          suppressedFull = full;
+        } else if (bar) {
+          suppressedReviewSig = bar.sig;
+          suppressedReviewUntil = now + MANUAL_SUPPRESS_MS;
+          suppressedFull = full;
+        }
+        if (weOpened && weOpened.kind === 'panel') {
+          suppressedPanelSig = weOpened.sig;
+          suppressedPanelUntil = now + MANUAL_SUPPRESS_MS;
+          suppressedFull = full;
+        }
+        if (weOpened && weOpened.kind === 'review' && weOpened.panelSig) {
+          // Reached through the Approvals panel row: suppress the
+          // panel entry too, or the panel reopens every cooldown
+          // only to re-find this same manual card.
+          suppressedPanelSig = weOpened.panelSig;
+          suppressedPanelUntil = now + MANUAL_SUPPRESS_MS;
+          suppressedFull = full;
+        }
+        panelMisses = 0;
+        if (weOpened) {
+          try { closeOpenSheet(); } catch (_) {}
+          weOpened = null;
+        }
+        return false;
+      }
+      // Sheet/panel we opened, nothing (left) to click in it: after
+      // an approval click, close it if it stayed open so it does
+      // not block the chat; an empty sheet gets a render grace
+      // period first, then is closed and its bar suppressed (the
+      // card is gone or never rendered — reopening would flash).
+      // A hidden panel is closed the same way but not suppressed:
+      // reopening it later is invisible and catches new cards.
+      if (weOpened) {
+        // Panel we opened, and its row for the waiting task is a
+        // bare "Review" button: click it NOW (continuation of the
+        // same open, not a new opener — no shared-cooldown wait,
+        // and never close the panel out from under the row, which
+        // is what the old empty-sheet resolution did). The sheet
+        // card is then vetted on the next scan like any other.
+        if (weOpened.kind === 'panel' && !weOpened.clickedAt) {
+          const rowBar = findReviewBar();
+          if (rowBar && !isSuppressed(rowBar.sig, suppressedReviewSig, suppressedReviewUntil)) {
+            const panelSig = weOpened.sig;
+            weOpened = { kind: 'review', sig: rowBar.sig, panelSig,
+              at: now, clickedAt: 0, manualBefore: manualFpsNow() };
+            lastPanelOpenAt = now;
+            panelMisses = 0;
+            rowBar.btn.click();
+            scheduleRescan();
+            return false;
+          }
+        }
+        const sheet = findOpenSheet();
+        const waited = now - weOpened.at;
+        if (weOpened.clickedAt) {
+          if (!sheet) { weOpened = null; }
+          else if (now - weOpened.clickedAt >= 600) {
+            try { closeOpenSheet(); } catch (_) {}
+            weOpened = null;
+          }
+          return false;
+        }
+        if (waited >= 12000) {
+          if (sheet) { try { closeOpenSheet(); } catch (_) {} }
+          if (sheet && weOpened.kind === 'review') {
+            suppressedReviewSig = weOpened.sig;
+            suppressedReviewUntil = now + EMPTY_SHEET_SUPPRESS_MS;
+            suppressedFull = full;
+          }
+          if (weOpened.kind === 'panel') {
+            // Panel opened, nothing actionable inside (no card, no
+            // Review row, no manual card): count the miss. Two in
+            // a row and the panel route is dead for 10 minutes —
+            // maybeOpenLastChat then falls back to the last chat
+            // instead of reopening this panel forever.
+            panelMisses += 1;
+            if (panelMisses >= 2) {
+              panelDeadUntil = now + 600000;
+              panelMisses = 0;
+              rootNoPanelSince = 0;
+            }
+          }
+          weOpened = null;
+        }
+        return false;
+      }
+      // Bar gone and nothing open: the pending card was resolved,
+      // so a later identical bar is a new card — lift suppression.
+      if (!findReviewBar()) { suppressedReviewSig = null; suppressedReviewUntil = 0; }
+      // One opener per tick, specific before general: the chat's
+      // own Review bar, then (hidden only) the Approvals panel,
+      // then (hidden root only) the last-chat fallback. All share
+      // the 15s opener cooldown, so they never double-open.
+      try { if (maybeRefreshHidden(now)) return false; } catch (_) {}
+      try { if (maybeOpenReviewBar(now)) return false; } catch (_) {}
+      try { if (maybeOpenApprovalsPanel(now)) return false; } catch (_) {}
+      try { if (maybeOpenLastChat(now)) return false; } catch (_) {}
+      try { maybeReturnToRoot(now); } catch (_) {}
+      return false;
+    };
+    setInterval(() => { try { if (window.__museAutoApprove === true) window.__museScanAutoApprove(); } catch (_) {} }, 1400);
+    // Upstream v1.9.3 engine: fast MutationObserver scan (debounced);
+    // all fork vetting/cooldown/rate-cap rules still decide.
+    if (typeof MutationObserver === 'function' && !window.__museAutoApproveObserver) {
+      let scanTimer = 0;
+      window.__museAutoApproveObserver = new MutationObserver(() => {
+        if (window.__museAutoApprove !== true || scanTimer) return;
+        scanTimer = setTimeout(() => { scanTimer = 0; try { window.__museScanAutoApprove(); } catch (_) {} }, 250);
+      });
+      try { window.__museAutoApproveObserver.observe(document.documentElement, { childList: true, subtree: true }); } catch (_) {}
+    }
+  } catch (_) {}
+})();
+"""#
+}
+
+/// Floating quote-reply pill, identical to Android's
+/// assets/quote-reply.js (keep the two copies in sync): upstream
+/// cd98a53 desktop pill adapted for touch selection. Selecting text
+/// in a chat shows a pill; tapping it inserts the selection into the
+/// composer as a "> " quote block. Nothing is sent.
+enum QuoteReplyScript {
+    static let source: String = #"""
+// Floating quote-reply pill on text selection in the muse.ai chat
+// (upstream cd98a53 desktop, adapted for touch): select text in a
+// message, tap the pill, the selection lands in the composer as a
+// "> " quote block — nothing is sent. Identical script on iOS
+// (embedded in WebViewManager.swift, QuoteReplyScript) and Android
+// (assets/quote-reply.js); keep the two copies in sync.
+// Touch adaptation vs desktop: mouseup/keyup never fire for a
+// long-press selection, so the pill is driven by touchend /
+// pointerup + a debounced selectionchange, sits BELOW the selection
+// when there is room (the native Copy callout owns the space above),
+// and is a 44px-class touch target. The native selection callout
+// still appears; the pill is an extra action, not a replacement.
+(() => {
+  try {
+    if (location.protocol !== 'https:') return;
+    if (window !== window.top) return;
+    const host = (location.hostname || '').toLowerCase();
+    if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return;
+    if (window.__museQuotePopInstalled) return;
+    window.__museQuotePopInstalled = true;
+    let __qText = '';
+    let __qTimer = null;
+    const ensureQuotePop = () => {
+      let btn = document.getElementById('__muse_quote_pop__');
+      if (btn) return btn;
+      btn = document.createElement('button');
+      btn.id = '__muse_quote_pop__';
+      btn.type = 'button';
+      btn.textContent = '↩ Quote';
+      Object.assign(btn.style, {
+        position: 'fixed', zIndex: '2147483645', display: 'none', alignItems: 'center', gap: '4px',
+        padding: '10px 16px', minHeight: '44px', borderRadius: '999px',
+        border: '1px solid rgba(255,255,255,0.16)',
+        background: 'rgba(20, 23, 31, 0.94)', color: '#ffffff', fontSize: '14px', fontWeight: '500',
+        lineHeight: '1.2', cursor: 'pointer', boxShadow: '0 8px 24px rgba(0,0,0,0.28)',
+        userSelect: 'none', WebkitUserSelect: 'none', transform: 'translateX(-50%)',
+        WebkitTapHighlightColor: 'transparent', touchAction: 'manipulation',
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
+      });
+      // Keep the selection alive until the click lands: a tap that
+      // first collapses the selection would quote nothing.
+      const keepSelection = (ev) => { ev.preventDefault(); ev.stopPropagation(); };
+      btn.addEventListener('touchstart', keepSelection, { passive: false });
+      btn.addEventListener('pointerdown', keepSelection);
+      btn.addEventListener('mousedown', keepSelection);
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const text = __qText;
+        hideQuotePop();
+        if (text) insertQuotedText(text);
+      });
+      document.documentElement.appendChild(btn);
+      return btn;
+    };
+    const hideQuotePop = () => {
+      __qText = '';
+      const btn = document.getElementById('__muse_quote_pop__');
+      if (btn && btn.style.display !== 'none') btn.style.display = 'none';
+    };
+    const isInsideEditable = (node) => {
+      let cur = node && node.nodeType === 1 ? node : (node ? node.parentElement : null);
+      while (cur) {
+        if (cur.id === '__muse_quote_pop__' || cur.id === '__muse_slash_palette__') return true;
+        const tag = (cur.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return true;
+        if (cur.getAttribute && (cur.getAttribute('contenteditable') === 'true'
+            || cur.getAttribute('role') === 'textbox')) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+    const findComposer = () => {
+      const cands = Array.from(document.querySelectorAll(
+        'textarea:not([disabled]):not([readonly]), [contenteditable="true"][role="textbox"], [contenteditable="true"]'));
+      let best = null;
+      let bestScore = -1;
+      for (const el of cands) {
+        if (el.closest && el.closest('#__muse_quote_pop__, #__muse_slash_palette__')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 80 || r.height < 18 || r.bottom <= 0 || r.top >= window.innerHeight) continue;
+        const score = r.top * 2 + r.width;
+        if (score > bestScore) { bestScore = score; best = el; }
+      }
+      return best;
+    };
+    const insertQuotedText = (raw) => {
+      const cleaned = String(raw || '').replace(/\r\n/g, '\n')
+        .split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
+      if (!cleaned) return;
+      const clipped = cleaned.length > 600 ? cleaned.slice(0, 600) + '…' : cleaned;
+      const quoteBlock = clipped.split('\n').map((l) => '> ' + l).join('\n') + '\n\n';
+      const composer = findComposer();
+      if (!composer) return;
+      composer.focus();
+      if (composer.tagName === 'TEXTAREA') {
+        const cur = composer.value || '';
+        const nextVal = cur.trim() ? (quoteBlock + cur) : quoteBlock;
+        const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+        if (desc && desc.set) desc.set.call(composer, nextVal); else composer.value = nextVal;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+        try { window.getSelection().removeAllRanges(); } catch (_) {}
+        try { composer.setSelectionRange(nextVal.length, nextVal.length); } catch (_) {}
+      } else {
+        const cur = (composer.innerText || composer.textContent || '').trim();
+        const nextVal = cur ? (quoteBlock + cur) : quoteBlock;
+        let applied = false;
+        try {
+          document.execCommand('selectAll', false, null);
+          applied = document.execCommand('insertText', false, nextVal);
+        } catch (_) {}
+        if (!applied || !(composer.textContent || '').includes(clipped.slice(0, 12))) {
+          composer.textContent = nextVal;
+          composer.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(composer);
+          range.collapse(false);
+          const sel = window.getSelection();
+          if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+        } catch (_) {}
+      }
+    };
+    const quoteLabel = () => {
+      const lang = (document.documentElement.lang || navigator.language || '').toLowerCase();
+      if (lang.startsWith('id')) return '↩ Kutip';
+      if (lang.startsWith('zh-tw') || lang.startsWith('zh-hk') || lang.startsWith('zh-hant')) return '↩ 引用回覆';
+      if (lang.startsWith('zh')) return '↩ 引用回复';
+      return '↩ Quote';
+    };
+    const updateQuotePop = () => {
+      try {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) { hideQuotePop(); return; }
+        if (isInsideEditable(sel.anchorNode) || isInsideEditable(sel.focusNode)) { hideQuotePop(); return; }
+        const text = (sel.toString() || '').trim();
+        if (text.length < 2 || text.length > 2000) { hideQuotePop(); return; }
+        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        if (!rect || (rect.width < 2 && rect.height < 2)) { hideQuotePop(); return; }
+        __qText = text;
+        const btn = ensureQuotePop();
+        btn.textContent = quoteLabel();
+        btn.setAttribute('aria-label', quoteLabel().replace(/^↩\s*/, ''));
+        const cx = Math.max(64, Math.min(window.innerWidth - 64, rect.left + rect.width / 2));
+        // Below the selection when it fits (native callout is above);
+        // above only near the bottom of the viewport.
+        const top = (rect.bottom + 56 < window.innerHeight)
+          ? (rect.bottom + 8)
+          : Math.max(8, rect.top - 52);
+        btn.style.left = Math.round(cx) + 'px';
+        btn.style.top = Math.round(top) + 'px';
+        btn.style.display = 'inline-flex';
+      } catch (_) {
+        hideQuotePop();
+      }
+    };
+    const scheduleQuotePop = (delay) => {
+      if (__qTimer) clearTimeout(__qTimer);
+      __qTimer = setTimeout(() => { __qTimer = null; updateQuotePop(); }, delay || 60);
+    };
+    const isPillEvent = (ev) => Boolean(ev.target && ev.target.closest
+      && ev.target.closest('#__muse_quote_pop__'));
+    document.addEventListener('touchend', (ev) => {
+      if (isPillEvent(ev)) return;
+      scheduleQuotePop(250);
+    }, { passive: true });
+    document.addEventListener('pointerup', (ev) => {
+      if (isPillEvent(ev)) return;
+      scheduleQuotePop(120);
+    });
+    document.addEventListener('mouseup', (ev) => {
+      if (isPillEvent(ev)) return;
+      scheduleQuotePop(60);
+    });
+    document.addEventListener('keyup', (ev) => {
+      if (ev.key === 'Escape') { hideQuotePop(); return; }
+      if (ev.shiftKey) scheduleQuotePop(60);
+    });
+    document.addEventListener('pointerdown', (ev) => {
+      if (isPillEvent(ev)) return;
+      hideQuotePop();
+    });
+    document.addEventListener('scroll', hideQuotePop, true);
+    window.addEventListener('resize', hideQuotePop);
+    window.addEventListener('popstate', hideQuotePop);
+    window.addEventListener('hashchange', hideQuotePop);
+    document.addEventListener('selectionchange', () => {
+      try {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) hideQuotePop();
+        else scheduleQuotePop(350);
+      } catch (_) {}
+    });
+  } catch (_) {}
+})();
+"""#
+}
+
+/// Reading-history scroll guard, identical to Android's
+/// assets/scroll-guard.js (keep the two copies in sync): upstream
+/// cb5e8d2 desktop guard ported to mobile.
+enum ScrollGuardScript {
+    static let source: String = #"""
+// Reading-history scroll guard (upstream cb5e8d2 desktop, ported to
+// mobile): while the user reads older messages, suppress Muse web's
+// unsolicited programmatic scroll-to-bottom. Identical script on iOS
+// (embedded in WebViewManager.swift, ScrollGuardScript) and Android
+// (assets/scroll-guard.js); keep the two copies in sync.
+(() => {
+  try {
+    if (location.protocol !== 'https:') return;
+    if (window !== window.top) return;
+    const host = (location.hostname || '').toLowerCase();
+    if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return;
+  // Reading-history scroll guard: suppresses Muse web's unsolicited scroll-to-bottom yanks while user is reading older messages
+  (() => {
+    if (window.__museScrollGuardInstalled) return;
+    window.__museScrollGuardInstalled = true;
+    let userReadingHistory = false;
+    let lockedScroller = null;
+    let lastUserScrollInputTs = 0;
+    let lastUserClickTs = 0;
+    let lastPath = location.pathname + location.search;
+
+    const isMainFeedScroller = (el) => {
+      if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+      if (el === document.body || el === document.documentElement) return false;
+      if (el.closest && el.closest('nav, aside, header, footer, form, [role="dialog"], [role="menu"], [contenteditable]')) return false;
+      const ch = el.clientHeight || 0;
+      const sh = el.scrollHeight || 0;
+      if (ch < 200 || sh <= ch + 80) return false;
+      try {
+        const r = el.getBoundingClientRect();
+        if (r.width < 240) return false;
+        const st = getComputedStyle(el);
+        return /(auto|scroll|overlay)/.test(st.overflowY || st.overflow || '');
+      } catch (_) {
+        return false;
+      }
+    };
+    const distFromBottom = (el) => Math.max(0, (el.scrollHeight || 0) - (el.scrollTop || 0) - (el.clientHeight || 0));
+    const findFeedFromTarget = (node) => {
+      let cur = node && node.nodeType === 1 ? node : node?.parentElement;
+      for (let d = 0; cur && d < 18; d++, cur = cur.parentElement) {
+        if (isMainFeedScroller(cur)) return cur;
+      }
+      return null;
+    };
+    const resetIfRouteChanged = () => {
+      const curPath = location.pathname + location.search;
+      if (curPath !== lastPath) {
+        lastPath = curPath;
+        userReadingHistory = false;
+        lockedScroller = null;
+      }
+    };
+
+    document.addEventListener('wheel', (ev) => {
+      resetIfRouteChanged();
+      lastUserScrollInputTs = Date.now();
+      const sc = findFeedFromTarget(ev.target);
+      if (!sc) return;
+      if (ev.deltaY < 0) {
+        if (distFromBottom(sc) > 60) {
+          userReadingHistory = true;
+          lockedScroller = sc;
+        }
+      } else if (ev.deltaY > 0 && distFromBottom(sc) < 48) {
+        userReadingHistory = false;
+      }
+    }, { capture: true, passive: true });
+
+    document.addEventListener('touchmove', () => {
+      lastUserScrollInputTs = Date.now();
+    }, { capture: true, passive: true });
+
+    document.addEventListener('pointerdown', (ev) => {
+      lastUserScrollInputTs = Date.now();
+      lastUserClickTs = Date.now();
+      const btn = ev.target && ev.target.closest ? ev.target.closest('button, [role="button"]') : null;
+      if (btn) {
+        const lbl = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '') + ' ' + (btn.textContent || '')).toLowerCase();
+        if (/send|submit|bottom|latest|发送|提交|回到底部|最新/.test(lbl)) {
+          userReadingHistory = false;
+        }
+      }
+    }, { capture: true, passive: true });
+
+    document.addEventListener('keydown', (ev) => {
+      const t = ev.target;
+      const inInput = Boolean(t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable));
+      if (inInput && ev.key === 'Enter' && !ev.shiftKey) {
+        userReadingHistory = false;
+        return;
+      }
+      if (!inInput && (ev.key === 'PageUp' || ev.key === 'ArrowUp' || ev.key === 'Home')) {
+        lastUserScrollInputTs = Date.now();
+      }
+    }, { capture: true, passive: true });
+
+    document.addEventListener('scroll', (ev) => {
+      resetIfRouteChanged();
+      const sc = ev.target;
+      if (!isMainFeedScroller(sc)) return;
+      const d = distFromBottom(sc);
+      if (d < 48) {
+        userReadingHistory = false;
+      } else if (d > 140 && Date.now() - lastUserScrollInputTs < 450) {
+        userReadingHistory = true;
+        lockedScroller = sc;
+      }
+    }, { capture: true, passive: true });
+
+    const shouldBlockProgrammaticScroll = (targetEl, isDownward) => {
+      resetIfRouteChanged();
+      if (!userReadingHistory) return false;
+      if (Date.now() - lastUserClickTs < 240) return false;
+      if (!lockedScroller || !lockedScroller.isConnected) {
+        userReadingHistory = false;
+        lockedScroller = null;
+        return false;
+      }
+      if (distFromBottom(lockedScroller) < 60) {
+        userReadingHistory = false;
+        return false;
+      }
+      if (!isDownward) return false;
+      return targetEl === lockedScroller || lockedScroller.contains(targetEl);
+    };
+
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    if (typeof origScrollIntoView === 'function') {
+      Element.prototype.scrollIntoView = function(...args) {
+        if (shouldBlockProgrammaticScroll(this, true)) return;
+        return origScrollIntoView.apply(this, args);
+      };
+    }
+    const origScrollTo = Element.prototype.scrollTo;
+    if (typeof origScrollTo === 'function') {
+      Element.prototype.scrollTo = function(...args) {
+        let targetTop = null;
+        if (args.length >= 2 && typeof args[1] === 'number') targetTop = args[1];
+        else if (args[0] && typeof args[0] === 'object' && typeof args[0].top === 'number') targetTop = args[0].top;
+        const isDownward = targetTop !== null && targetTop > (this.scrollTop || 0) + 40;
+        if (shouldBlockProgrammaticScroll(this, isDownward)) return;
+        return origScrollTo.apply(this, args);
+      };
+    }
+  })();
+  } catch (_) {}
+})();
+"""#
+}
