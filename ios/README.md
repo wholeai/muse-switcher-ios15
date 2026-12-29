@@ -98,3 +98,5 @@ as an artifact without making a release.
 ## License
 
 MIT, same as the rest of this repository — see [`../LICENSE`](../LICENSE).
+
+<!-- iOS 15 build -->
