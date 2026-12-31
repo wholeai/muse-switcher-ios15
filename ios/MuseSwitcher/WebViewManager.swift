@@ -14,7 +14,7 @@ final class WebViewManager: ObservableObject {
     static let shared = WebViewManager()
 
     static let museURL = URL(string: "https://muse.ai")!
-    static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+    static let desktopUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.8 Mobile/15E148 Safari/604.1"
 
     static var usesCookieVault: Bool {
         if #available(iOS 17.0, *) { return false }
