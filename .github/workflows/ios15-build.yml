@@ -8,7 +8,7 @@ on:
       - '.github/workflows/ios15-build.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -22,7 +22,7 @@ jobs:
           xcodebuild -project ios/MuseSwitcher.xcodeproj \
             -scheme MuseSwitcher -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' -derivedDataPath build-ios15 \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO MARKETING_VERSION=1.9.${{ github.run_number }} CURRENT_PROJECT_VERSION=${{ github.run_number }} CODE_SIGN_IDENTITY='' build
 
       - name: Package and verify IPA
         run: |
@@ -44,3 +44,13 @@ jobs:
           name: MuseSwitcher-ios15-unsigned
           path: dist-ios15/MuseSwitcher-ios15-unsigned.ipa
           if-no-files-found: error
+          
+      - name: Publish release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.9.${{ github.run_number }}-ios15"
+          gh release create "$TAG" dist-ios15/MuseSwitcher-ios15-unsigned.ipa \
+            --title "Muse Switcher iOS 15 $TAG" \
+            --notes "Unsigned IPA for iOS 15.0+, install with TrollStore. Commit ${{ github.sha }}"
