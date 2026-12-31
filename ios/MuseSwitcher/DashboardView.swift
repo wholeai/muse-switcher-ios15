@@ -251,10 +251,10 @@ struct AccountsDeckView: View {
                     } else if dy > 70 || predicted > 180 {
                         settleDeck(step: -1)
                     } else {
-                        withAnimation(.easeOut(duration: 0.22),
-                                      completionCriteria: .logicallyComplete) {
+                        withAnimation(.easeOut(duration: 0.22)) {
                             dragOffset = 0
-                        } completion: {
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                             scrollLocked = false
                         }
                     }

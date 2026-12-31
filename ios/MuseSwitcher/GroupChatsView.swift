@@ -198,6 +198,8 @@ struct GroupChatsView: View {
                     Button(L("Close")) { dismiss() }
                         .disabled(engine.isRunning)
                 }
+            } else {
+                ToolbarItem(placement: .cancellationAction) { EmptyView() }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
