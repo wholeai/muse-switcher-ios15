@@ -32,7 +32,7 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$PLIST")" = '15.0'
           EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")
           test -f "$APP/$EXEC"
-          lipo -verify_arch arm64 "$APP/$EXEC"
+          lipo "$APP/$EXEC" -verify_arch arm64
           mkdir -p ios15-package/Payload dist-ios15
           cp -R "$APP" ios15-package/Payload/
           (cd ios15-package && zip -qry ../dist-ios15/MuseSwitcher-ios15-unsigned.ipa Payload)
