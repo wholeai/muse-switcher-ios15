@@ -1,5 +1,3 @@
-> ## Muse Switcher has moved to SwitchShelf
-> This repo is frozen and will be archived. Development continues in SwitchShelf by Fallahi Bagaskara: https://github.com/fallahibagaskara/switchshelf — export a backup here (Settings > Backup > Export) and import it in SwitchShelf.
 
 # Muse Switcher — Native macOS, Windows, iOS & Android Multi-Account Client for Meta Muse (`muse.ai`)
 
@@ -104,7 +102,6 @@ to its authors.
 
 ### New in v1.8.10 (final release)
 
-- **Farewell announcement** — Muse Switcher is frozen; [SwitchShelf](https://github.com/fallahibagaskara/switchshelf/releases/latest) by Fallahi Bagaskara is the successor on macOS, Windows, Linux, iOS and Android. All four platforms now show a banner with a Download SwitchShelf button. Export a backup here (Settings, Backup, Export) and import it in SwitchShelf; all accounts come with you.
 
 ### New in v1.8.9
 
