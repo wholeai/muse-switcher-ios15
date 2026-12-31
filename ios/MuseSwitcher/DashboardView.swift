@@ -923,6 +923,7 @@ struct DashboardView: View {
         store.selectAccount(id: draft.targetID)
     }
 
+    @ViewBuilder
     private func accountMenu(_ account: MuseAccount) -> some View {
         Button {
             detailAccount = account
