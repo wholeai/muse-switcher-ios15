@@ -158,7 +158,7 @@ struct GroupChatsView: View {
     }
 
     private var groupList: some View {
-        ScrollView {
+        ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 14) {
                 if engine.isRunning {
                     runningBanner

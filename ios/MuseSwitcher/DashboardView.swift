@@ -195,29 +195,29 @@ struct AccountsDeckView: View {
         // 0 at rest, 1 once the finger has travelled most of a
         // card. Behind cards interpolate on this, so the stack
         // morphs continuously instead of jumping on release.
-        let progress = min(1, abs(dragOffset) / max(1, Self.cardHeight * 0.6))
+        let progress: CGFloat = min(1, abs(dragOffset) / max(1, Self.cardHeight * 0.6))
         let up = dragOffset < 0
         return ZStack(alignment: .bottom) {
             if count > 2 {
                 bigCard(next2)
                     .frame(height: Self.cardHeight)
-                    .scaleEffect(up ? 0.92 + 0.04 * progress : 0.92 - 0.02 * progress)
-                    .offset(y: up ? -20 + 10 * progress : -20 - 6 * progress)
-                    .opacity(up ? 1 : 1 - 0.4 * progress)
+                    .scaleEffect(CGFloat(up ? 0.92 + 0.04 * progress : 0.92 - 0.02 * progress))
+                    .offset(y: CGFloat(up ? -20 + 10 * progress : -20 - 6 * progress))
+                    .opacity(up ? 1 : 1 - 0.4 * Double(progress))
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
             if count > 1 {
                 bigCard(next)
                     .frame(height: Self.cardHeight)
-                    .scaleEffect(up ? 0.96 + 0.04 * progress : 0.96 - 0.04 * progress)
-                    .offset(y: up ? -10 + 10 * progress : -10 - 10 * progress)
+                    .scaleEffect(CGFloat(up ? 0.96 + 0.04 * progress : 0.96 - 0.04 * progress))
+                    .offset(y: CGFloat(up ? -10 + 10 * progress : -10 - 10 * progress))
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
             bigCard(front, interactive: true)
-                .scaleEffect(up ? 1 : 1 - 0.04 * progress)
-                .offset(y: up ? dragOffset : -10 * progress)
+                .scaleEffect(CGFloat(up ? 1 : 1 - 0.04 * progress))
+                .offset(y: CGFloat(up ? dragOffset : -10 * progress))
             if count > 1, dragOffset > 0 {
                 // Previous card slides in from the top, following
                 // the finger 1:1, covering the front card.
@@ -276,11 +276,12 @@ struct AccountsDeckView: View {
         // Duration follows the remaining distance and easeOut
         // lands exactly on target (a spring overshoots, then the
         // swap reads as a hitch).
-        let remaining = min(1, abs(target - dragOffset) / (Self.cardHeight + 24))
-        withAnimation(.easeOut(duration: 0.16 + 0.18 * remaining),
-                      completionCriteria: .logicallyComplete) {
+        let remaining: CGFloat = min(1, abs(target - dragOffset) / (Self.cardHeight + 24))
+        let duration = 0.16 + 0.18 * Double(remaining)
+        withAnimation(.easeOut(duration: duration)) {
             dragOffset = target
-        } completion: {
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
             let index = carouselID.flatMap { id in accounts.firstIndex { $0.id == id } } ?? 0
             let next = (index + step + accounts.count) % accounts.count
             // Swap with animations explicitly off: the card on

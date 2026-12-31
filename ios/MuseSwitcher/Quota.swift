@@ -161,7 +161,7 @@ final class QuotaService: ObservableObject {
         // (including "function missing / Turbopack not ready", where the
         // flag was never set).
         for _ in 0..<8 {
-            try? await Task.sleep(for: .milliseconds(720))
+            try? await Task.sleep(nanoseconds: 720_000_000)
             let inflight = (try? await webView.evaluateJavaScript("Boolean(window.__museQuotaInflight)")) as? Bool ?? false
             if !inflight { break }
         }
