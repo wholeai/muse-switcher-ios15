@@ -13,6 +13,7 @@ struct MuseAccount: Identifiable, Codable, Equatable {
     var id: UUID
     var name: String
     var email: String?
+    var tags: [String]
     var colorHex: String
     var cookies: [StoredCookie]
     var createdAt: Date
@@ -53,11 +54,13 @@ struct MuseAccount: Identifiable, Codable, Equatable {
         lastOpenedAt: Date? = nil,
         proxy: AccountProxySettings? = nil,
         autoApprove: Bool = false,
-        autoApproveFull: Bool = false
+        autoApproveFull: Bool = false,
+        tags: [String] = []
     ) {
         self.id = id
         self.name = name
         self.email = email
+        self.tags = tags
         self.colorHex = colorHex
         self.cookies = cookies
         self.createdAt = createdAt
@@ -71,7 +74,7 @@ struct MuseAccount: Identifiable, Codable, Equatable {
     // synthesized encoder encodes exactly these keys, so omitting
     // proxy here would silently drop it on every save.
     enum CodingKeys: String, CodingKey {
-        case id, name, email, colorHex, cookies, createdAt, lastOpenedAt, proxy, autoApprove, autoApproveFull
+        case id, name, email, tags, colorHex, cookies, createdAt, lastOpenedAt, proxy, autoApprove, autoApproveFull
     }
 
     /// Hand-written so accounts.json from older builds (no proxy /
@@ -81,6 +84,7 @@ struct MuseAccount: Identifiable, Codable, Equatable {
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         email = try c.decodeIfPresent(String.self, forKey: .email)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         colorHex = try c.decode(String.self, forKey: .colorHex)
         cookies = try c.decodeIfPresent([StoredCookie].self, forKey: .cookies) ?? []
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()

@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A15151500000000000000011 /* BackupWebDAV.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15151500000000000000012 /* BackupWebDAV.swift */; };
+		A15151500000000000000013 /* UsageAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15151500000000000000014 /* UsageAnalysis.swift */; };
+		A15151500000000000000015 /* ContextHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15151500000000000000016 /* ContextHandoff.swift */; };
 		A15151500000000000000001 /* CookieVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15151500000000000000002 /* CookieVault.swift */; };
 		035EDB324EC4029C2FF9839C /* GroupChatModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = E18C1E0090C4B6E7BCCC69E2 /* GroupChatModels.swift */; };
 		06FCF3B7BC14AB1CDFF1CF56 /* WebViewManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E94855F69596E3C554DC8F8 /* WebViewManager.swift */; };
@@ -33,6 +36,9 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A15151500000000000000012 /* BackupWebDAV.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupWebDAV.swift; sourceTree = "<group>"; };
+		A15151500000000000000014 /* UsageAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageAnalysis.swift; sourceTree = "<group>"; };
+		A15151500000000000000016 /* ContextHandoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextHandoff.swift; sourceTree = "<group>"; };
 		A15151500000000000000002 /* CookieVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CookieVault.swift; sourceTree = "<group>"; };
 		0C728D697B302573296BE6A2 /* GroupChatScripts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupChatScripts.swift; sourceTree = "<group>"; };
 		12F1C9823B7D241C34392D7F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -107,6 +113,9 @@
 				8E627F698A7201F6CED34EA0 /* AccountStore.swift */,
 				972C0BBAF7934483A1270E4D /* CookieSync.swift */,
 				A15151500000000000000002 /* CookieVault.swift */,
+				A15151500000000000000012 /* BackupWebDAV.swift */,
+				A15151500000000000000014 /* UsageAnalysis.swift */,
+				A15151500000000000000016 /* ContextHandoff.swift */,
 				9E94855F69596E3C554DC8F8 /* WebViewManager.swift */,
 				B129911A12B0EC7ED4E3909B /* MuseWebView.swift */,
 				F49933B2A32D31EFCFB077CA /* ContentView.swift */,
@@ -200,6 +209,9 @@
 				FE4B72B1369703F5D25A6B12 /* AccountStore.swift in Sources */,
 				83F33507691D34B2969B1090 /* CookieSync.swift in Sources */,
 				A15151500000000000000001 /* CookieVault.swift in Sources */,
+				A15151500000000000000011 /* BackupWebDAV.swift in Sources */,
+				A15151500000000000000013 /* UsageAnalysis.swift in Sources */,
+				A15151500000000000000015 /* ContextHandoff.swift in Sources */,
 				06FCF3B7BC14AB1CDFF1CF56 /* WebViewManager.swift in Sources */,
 				C13653F61F6E3E397CFF04A7 /* MuseWebView.swift in Sources */,
 				8C9155BE6CFAC86E5231C0A3 /* ContentView.swift in Sources */,

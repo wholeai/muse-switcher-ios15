@@ -102,6 +102,8 @@ import WebKit
 
 @MainActor
 final class GroupChatEngine: ObservableObject {
+    static let shared = GroupChatEngine()
+
     /// Separate jars allow up to three turns; the legacy shared jar
     /// requires one turn at a time. Everyone else queues.
     static var maxConcurrent: Int { WebViewManager.usesCookieVault ? 1 : 3 }
@@ -275,7 +277,8 @@ final class GroupChatEngine: ObservableObject {
             // @api / @cli have no agents here and are simply ignored.
             let wantsAuto = autoClaude || parsed.channels.contains("muse")
             if wantsAuto && dispatch.isEmpty {
-                guard let picked = pickAutoAccount(groupID: groupID, eligible: eligible, excluded: []) else {
+                let excluded = group.workflowMode == .commander ? Set(group.members.prefix(1).map(\.accountID)) : []
+                guard let picked = pickAutoAccount(groupID: groupID, eligible: eligible, excluded: excluded) else {
                     return "All Muse accounts in this group have exhausted their quota, based on the last quota reading, so @Muse has nobody to route to."
                 }
                 dispatch.append((picked, true))
@@ -284,6 +287,19 @@ final class GroupChatEngine: ObservableObject {
                 // Desktop's fallback, lone misspelled mention included.
                 dispatch = eligible.map { ($0, false) }
             }
+        }
+
+        if group.workflowMode == .commander {
+            guard let commanderID = group.members.first?.accountID,
+                  let commander = eligible.first(where: { $0.account.id == commanderID }) else {
+                return "The configured commander is unavailable. Edit the group and select a commander."
+            }
+            dispatch.removeAll { $0.member.account.id == commanderID }
+            if dispatch.isEmpty {
+                dispatch = eligible.filter { $0.account.id != commanderID }.map { ($0, false) }
+            }
+            guard !dispatch.isEmpty else { return "Commander mode needs at least one worker." }
+            dispatch.insert((commander, false), at: 0)
         }
 
         // The user message (text exactly as typed, targets as resolved)
@@ -366,11 +382,12 @@ final class GroupChatEngine: ObservableObject {
                     await self.runA2aChain(context: context, job: job, rawText: effectiveText, hopDepth: 0, visited: visited)
                 }
             } else {
-                // Parallel, commander with one target, review <2.
+                // Parallel or review with fewer than two targets.
                 firstRound = await self.runParallelCollecting(
                     context: context, jobs: jobs, rawText: effectiveText, stageInstruction: nil)
             }
-            if rounds > 1, mode != .a2aRelay, !firstRound.isEmpty, self.isCurrent(context) {
+            if rounds > 1, mode != .a2aRelay, mode != .commander,
+               !firstRound.isEmpty, self.isCurrent(context) {
                 await self.runDiscussionRounds(
                     context: context, dispatch: dispatchSnapshot,
                     rawText: effectiveText, totalRounds: rounds, previous: firstRound)
@@ -737,19 +754,17 @@ final class GroupChatEngine: ObservableObject {
             context.groups.mutateGroup(id: context.groupID, persist: true) { $0.messages.append(message) }
             workerJobs.append(Job(accountID: item.member.account.id, messageID: message.id, autoRouted: item.autoRouted))
         }
-        // Workers run concurrently, each with its own execute instruction.
-        let outcomes = await runConcurrentlyCollecting(jobs: workerJobs) { job in
-            let worker = workers.first { $0.member.account.id == job.accountID }?.member
-            return await self.runJob(
+        var results: [(author: String, text: String)] = [(plan.name, plan.reply)]
+        for (job, item) in zip(workerJobs, workers) {
+            guard isCurrent(context) else { return results }
+            let worker = item.member
+            let outcome = await runJob(
                 context: context, job: job, rawText: rawText,
                 stageInstruction: GroupChatLogic.commanderExecuteInstruction(
                     commander: commander.account.name, plan: plan.reply,
-                    worker: worker?.account.name ?? "", workerRole: worker?.role ?? ""),
+                    worker: worker.account.name, workerRole: worker.role ?? ""),
                 a2aHop: nil
             )
-        }
-        var results: [(author: String, text: String)] = [(plan.name, plan.reply)]
-        for outcome in outcomes {
             if case .success(let success) = outcome { results.append((success.name, success.reply)) }
         }
         guard isCurrent(context) else { return results }

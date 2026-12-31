@@ -420,6 +420,12 @@ struct AccountScreenView: View {
     @EnvironmentObject private var store: AccountStore
     @ObservedObject private var quota = QuotaService.shared
     @State private var showAutoApproveConfirmation = false
+    @State private var manualHandoff: ContextHandoffDraft?
+
+    private var handoff: ContextHandoffDraft? {
+        guard store.pendingHandoff?.targetID == account.id else { return nil }
+        return store.pendingHandoff
+    }
 
     private var autoApproveOn: Bool {
         store.account(id: account.id)?.autoApprove ?? false
@@ -499,6 +505,29 @@ struct AccountScreenView: View {
             } message: {
                 Text(L("Filtered: one-time tool “Allow” buttons for this account are clicked automatically, including publish/post/upload/schedule content. Payment/purchase, sending email or messages to people, cards whose main purpose is deleting, password/credential/security changes, “Always allow”, and anything ambiguous stay manual.\n\nFull: EVERY standard one-time “Allow”/“Approve” card is clicked automatically, whatever the task — including payment, deleting and password cards. Only “Always allow” (permanent permission) is never clicked. Full is dangerous: only choose it for an account where that is really what you want. Detection is text-based and cannot be perfect in either mode."))
             }
+            .task(id: handoff?.id) {
+                if let handoff { await fillHandoff(handoff) }
+            }
+            .sheet(item: $manualHandoff) { draft in
+                AppNavigationView {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(draft.prompt).textSelection(.enabled).padding()
+                    }
+                    .navigationTitle(L("Copy handoff draft"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(L("Done")) { manualHandoff = nil }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(L("Copy")) {
+                                UIPasteboard.general.string = draft.prompt
+                                manualHandoff = nil
+                            }
+                        }
+                    }
+                }
+            }
             .task {
                 // Collect auto-approve clicks into the audit log while this
                 // account is on screen.
@@ -507,6 +536,30 @@ struct AccountScreenView: View {
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                 }
             }
+    }
+
+    @MainActor
+    private func fillHandoff(_ draft: ContextHandoffDraft) async {
+        let manager = WebViewManager.shared
+        let script = ContextHandoffScript.prefill(draft.prompt)
+        for _ in 0..<30 {
+            guard !Task.isCancelled, handoff?.id == draft.id,
+                  manager.canDisplay(accountID: account.id, webView: webView) else { return }
+            if !webView.isLoading, ContextHandoffScript.isMuse(webView.url) {
+                let result = (try? await webView.evaluateJavaScript(script)) as? String
+                guard !Task.isCancelled, handoff?.id == draft.id,
+                      manager.canDisplay(accountID: account.id, webView: webView) else { return }
+                if result == "filled" {
+                    store.pendingHandoff = nil
+                    return
+                }
+                if result == "draft-exists" || result == "not-empty" { break }
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        guard !Task.isCancelled, handoff?.id == draft.id else { return }
+        manualHandoff = draft
+        store.pendingHandoff = nil
     }
 
     private var switcherPill: some View {

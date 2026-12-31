@@ -20,13 +20,22 @@ struct QuotaSnapshot: Codable, Equatable {
     var extraValue: String?
     var extraSubtext: String?
     var extraUsedPercent: Int?
+    var extraRemainingBalance: Double? = nil
     /// When the detail was actually obtained in the page (stamped by the
     /// injected script), not merely when Swift last looked at it. A reading
     /// restored from the page's localStorage keeps its original time.
     var checkedAt: Date
 
-    var planRemainingPercent: Int? { planUsedPercent.map { max(0, min(100, 100 - $0)) } }
-    var extraRemainingPercent: Int? { extraUsedPercent.map { max(0, min(100, 100 - $0)) } }
+    var planRemainingPercent: Int? { planUsedPercent.map { 100 - min(100, max(0, $0)) } }
+    var extraRemainingPercent: Int? { extraUsedPercent.map { 100 - min(100, max(0, $0)) } }
+
+    var isLowForHandoff: Bool {
+        let status = planValue.lowercased()
+        if status.contains("unlimited") || status.contains("无限") || status.contains("無限") { return false }
+        if let remaining = planRemainingPercent, remaining <= 15 { return true }
+        return ["low quota", "quota low", "exhausted", "depleted", "偏低", "用尽", "用盡", "耗尽", "耗盡"]
+            .contains { status.contains($0) } || status.trimmingCharacters(in: .whitespacesAndNewlines) == "0%"
+    }
 }
 
 /// Reads Muse quota out of each account's own WKWebView, the same way the
@@ -79,6 +88,7 @@ final class QuotaService: ObservableObject {
     @Published private(set) var refreshing: Set<UUID> = []
     @Published private(set) var scheduledByAccount: [UUID: [ScheduledTaskItem]] = [:]
     @Published private(set) var hourlyBuckets: [UsageHourBucket] = []
+    @Published private(set) var usageReadings: [UsageReading] = []
 
     /// Minimum gap between automatic (non-forced) reads of one account.
     private static let autoRefreshInterval: TimeInterval = 30
@@ -102,12 +112,19 @@ final class QuotaService: ObservableObject {
 
     private let cacheURL: URL
     private let hourlyURL: URL
+    private let usageURL: URL
 
     private init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         self.cacheURL = support.appendingPathComponent("quota-cache.json")
         self.hourlyURL = support.appendingPathComponent("usage-hourly.json")
+        self.usageURL = support.appendingPathComponent("usage-readings.json")
+        if let data = try? Data(contentsOf: usageURL),
+           let readings = try? UsageReading.decodeJSON(data) {
+            usageReadings = readings
+        }
+        pruneUsage()
         loadCache()
         loadHourly()
     }
@@ -135,6 +152,8 @@ final class QuotaService: ObservableObject {
            Date().timeIntervalSince(last) < Self.autoRefreshInterval {
             return
         }
+        guard WebViewManager.shared.canDisplay(accountID: accountID, webView: webView) else { return }
+        pruneUsage()
         refreshing.insert(accountID)
         Task { [weak self] in
             guard let self else { return }
@@ -173,19 +192,25 @@ final class QuotaService: ObservableObject {
         if let schedRaw = (try? await webView.evaluateJavaScript(Self.readScheduledJs)) as? String,
            let schedData = schedRaw.data(using: .utf8),
            let tasks = try? JSONDecoder().decode([ScheduledTaskItem].self, from: schedData),
-           !forgottenAccountIDs.contains(accountID) {
+           !forgottenAccountIDs.contains(accountID),
+           WebViewManager.shared.canDisplay(accountID: accountID, webView: webView) {
             scheduledByAccount[accountID] = Array(tasks.prefix(40))
         }
-        guard let raw = (try? await webView.evaluateJavaScript(Self.readDetailJs)) as? String,
+        let detailScript = Self.readDetailJs(allowPageCache: !WebViewManager.usesCookieVault)
+        guard let raw = (try? await webView.evaluateJavaScript(detailScript)) as? String,
               !forgottenAccountIDs.contains(accountID),
+              WebViewManager.shared.canDisplay(accountID: accountID, webView: webView),
               let data = raw.data(using: .utf8),
               let result = try? JSONDecoder().decode(ReadResult.self, from: data),
               let snapshot = result.snapshot else {
             return // keep whatever we had; never publish a guess
         }
-        lastSuccessfulReadAt[accountID] = Date()
-        // Never let an older in-page/localStorage detail overwrite a newer
-        // snapshot we already hold.
+        let now = Date()
+        lastSuccessfulReadAt[accountID] = now
+        usageReadings.append(UsageReading(accountID: accountID, refreshedAt: now, quota: snapshot))
+        saveUsage()
+        // Never let an older in-page detail overwrite a newer snapshot.
+        // On legacy iOS the script never falls back to the shared cache.
         if let existing = snapshots[accountID], existing.checkedAt > snapshot.checkedAt {
             return
         }
@@ -198,21 +223,23 @@ final class QuotaService: ObservableObject {
     /// localStorage cache only when it carries the timestamp this port
     /// stamps next to it — an undated cache entry would masquerade as a
     /// fresh reading. Returns a JSON string, or null.
-    private static let readDetailJs = """
-    (() => {
-      try {
-        let detail = window.__museQuotaDetail || null;
-        let at = (typeof window.__museQuotaDetailAt === 'number') ? window.__museQuotaDetailAt : null;
-        if (!detail) {
-          const c = localStorage.getItem('__muse_cached_quota_detail_v2__');
-          const ca = Number(localStorage.getItem('__muse_cached_quota_detail_v2_at__'));
-          if (c && ca > 0) { detail = JSON.parse(c); at = ca; }
-        }
-        if (!detail) return null;
-        return JSON.stringify({ detail: detail, at: at || Date.now() });
-      } catch (_) { return null; }
-    })();
-    """
+    private static func readDetailJs(allowPageCache: Bool) -> String {
+        """
+        (() => {
+          try {
+            let detail = window.__museQuotaDetail || null;
+            let at = (typeof window.__museQuotaDetailAt === 'number') ? window.__museQuotaDetailAt : null;
+            if (!detail && \(allowPageCache)) {
+              const c = localStorage.getItem('__muse_cached_quota_detail_v2__');
+              const ca = Number(localStorage.getItem('__muse_cached_quota_detail_v2_at__'));
+              if (c && ca > 0) { detail = JSON.parse(c); at = ca; }
+            }
+            if (!detail) return null;
+            return JSON.stringify({ detail: detail, at: at || Date.now() });
+          } catch (_) { return null; }
+        })();
+        """
+    }
 
     // MARK: - Deletion
 
@@ -233,15 +260,29 @@ final class QuotaService: ObservableObject {
         }
         refreshing.subtract(accountIDs)
         hourlyBuckets.removeAll { accountIDs.contains(UUID(uuidString: $0.accountID) ?? UUID()) }
+        usageReadings.removeAll { accountIDs.contains($0.accountID) }
+        saveUsage()
         saveHourly()
         saveCache()
+    }
+
+    func pruneUsage(now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(-30 * 86_400)
+        guard usageReadings.contains(where: { $0.refreshedAt < cutoff }) else { return }
+        usageReadings.removeAll { $0.refreshedAt < cutoff }
+        saveUsage()
+    }
+
+    private func saveUsage() {
+        guard let data = try? UsageReading.json(usageReadings) else { return }
+        try? data.write(to: usageURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     // MARK: - Hourly usage + scheduled
 
     private func recordHourlyDelta(accountID: UUID, previous: QuotaSnapshot?, next: QuotaSnapshot) {
         guard let prevUsed = previous?.planUsedPercent, let nextUsed = next.planUsedPercent else { return }
-        let delta = Double(nextUsed - prevUsed)
+        let delta = Double(nextUsed) - Double(prevUsed)
         // A reset (negative) or an unchanged reading is not consumption.
         guard delta > 0, delta <= 100 else { return }
         let hourMs = Int64(Date().timeIntervalSince1970 * 1000) / 3_600_000 * 3_600_000
@@ -431,7 +472,8 @@ final class QuotaService: ObservableObject {
             extraValue = topupVal || (extraUsedPercent !== null ? ('Used ' + extraUsedPercent + '%') : null);
             extraSubtext = 'Never expires';
           }
-          return { planLabel, planValue, planSubtext, planUsedPercent, extraLabel, extraValue, extraSubtext, extraUsedPercent };
+          const extraRemainingBalance = Number.isFinite(topupBal) && topupBal >= 0 ? topupBal : null;
+          return { planLabel, planValue, planSubtext, planUsedPercent, extraLabel, extraValue, extraSubtext, extraUsedPercent, extraRemainingBalance };
         };
 
         const SKIP_INSPECT_KEYS = new Set([
@@ -733,6 +775,7 @@ private struct ReadResult: Decodable {
             extraValue: detail.extraValue,
             extraSubtext: detail.extraSubtext,
             extraUsedPercent: detail.extraUsedPercent,
+            extraRemainingBalance: detail.extraRemainingBalance,
             checkedAt: checkedAt
         )
     }
@@ -747,10 +790,11 @@ private struct RawQuotaDetail: Decodable {
     var extraValue: String?
     var extraSubtext: String?
     var extraUsedPercent: Int?
+    var extraRemainingBalance: Double?
 
     private enum CodingKeys: String, CodingKey {
         case planLabel, planValue, planSubtext, planUsedPercent
-        case extraLabel, extraValue, extraSubtext, extraUsedPercent
+        case extraLabel, extraValue, extraSubtext, extraUsedPercent, extraRemainingBalance
     }
 
     init(from decoder: Decoder) throws {
@@ -763,6 +807,7 @@ private struct RawQuotaDetail: Decodable {
         extraValue = Self.text(c, .extraValue)
         extraSubtext = Self.text(c, .extraSubtext)
         extraUsedPercent = Self.percent(c, .extraUsedPercent)
+        extraRemainingBalance = try? c.decodeIfPresent(Double.self, forKey: .extraRemainingBalance)
     }
 
     private static func text(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> String? {
@@ -781,6 +826,6 @@ private struct RawQuotaDetail: Decodable {
             value = Double(string.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "%"))))
         }
         guard let value, value.isFinite else { return nil }
-        return max(0, min(100, Int(value.rounded())))
+        return Int(max(0, min(100, value.rounded())))
     }
 }

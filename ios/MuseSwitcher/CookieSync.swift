@@ -281,7 +281,35 @@ enum EncryptedBackup {
         }
     }
 
+    // Optional iOS extension: desktop v1 readers ignore unknown payload keys.
+    struct Preferences: Codable {
+        var appLanguage: String?
+        var appAppearance: String?
+        var keepAwakeForAutoApprove: Bool?
+
+        static func current() -> Preferences {
+            let defaults = UserDefaults.standard
+            return Preferences(appLanguage: defaults.string(forKey: "appLanguage") ?? "en",
+                               appAppearance: defaults.string(forKey: "appAppearance") ?? "system",
+                               keepAwakeForAutoApprove: defaults.bool(forKey: "keepAwakeForAutoApprove"))
+        }
+
+        func restore() {
+            let defaults = UserDefaults.standard
+            if let appLanguage, AppLanguage(rawValue: appLanguage) != nil {
+                defaults.set(appLanguage, forKey: "appLanguage")
+            }
+            if let appAppearance, AppAppearance(rawValue: appAppearance) != nil {
+                defaults.set(appAppearance, forKey: "appAppearance")
+            }
+            if let keepAwakeForAutoApprove {
+                defaults.set(keepAwakeForAutoApprove, forKey: "keepAwakeForAutoApprove")
+            }
+        }
+    }
+
     struct ImportResult {
+        var preferences: Preferences?
         var addedAccounts: [MuseAccount]
         var skippedAccounts: Int
         var totalCookies: Int
@@ -301,7 +329,8 @@ enum EncryptedBackup {
         accounts: [MuseAccount],
         groups: [GroupChatGroup],
         includeGroups: Bool,
-        password: String
+        password: String,
+        preferences: Preferences? = nil
     ) throws -> Data {
         let pass = password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard pass.count >= 4 else { throw BackupError.shortPassword }
@@ -320,7 +349,8 @@ enum EncryptedBackup {
                     alias: account.name,
                     email: account.email,
                     createdAtMs: Int64(account.createdAt.timeIntervalSince1970 * 1000),
-                    authState: account.isLoggedIn ? "authenticated" : "unknown"
+                    authState: account.isLoggedIn ? "authenticated" : "unknown",
+                    tags: account.tags
                 )
             },
             accountCookies: accountCookies,
@@ -328,7 +358,8 @@ enum EncryptedBackup {
             externalAgents: [],
             skills: [],
             plugins: [],
-            siteAdapterOverrides: []
+            siteAdapterOverrides: [],
+            iosSettings: preferences
         )
 
         var salt = Data(count: 16)
@@ -372,7 +403,8 @@ enum EncryptedBackup {
     static func importData(
         _ data: Data,
         password: String,
-        existing: [MuseAccount]
+        existing: [MuseAccount],
+        reservedIDs: Set<UUID> = []
     ) throws -> ImportResult {
         let pass = password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard pass.count >= 4 else { throw BackupError.shortPassword }
@@ -380,14 +412,15 @@ enum EncryptedBackup {
               envelope.format == "muse-switcher-backup-v1" else {
             throw BackupError.unsupportedFormat
         }
-        guard let salt = Data(base64Encoded: envelope.salt),
-              let iv = Data(base64Encoded: envelope.iv),
-              let tag = Data(base64Encoded: envelope.tag),
+        guard envelope.kdf == "pbkdf2-sha256",
+              let salt = Data(base64Encoded: envelope.salt), salt.count >= 16,
+              let iv = Data(base64Encoded: envelope.iv), iv.count == 12,
+              let tag = Data(base64Encoded: envelope.tag), tag.count == 16,
               let ciphertext = Data(base64Encoded: envelope.ciphertext) else {
             throw BackupError.corrupted
         }
-        let key = try pbkdf2Sha256(
-            password: pass, salt: salt, iterations: max(10_000, envelope.iterations))
+        let iterations = (10_000...1_000_000).contains(envelope.iterations) ? envelope.iterations : 120_000
+        let key = try pbkdf2Sha256(password: pass, salt: salt, iterations: iterations)
         let payload: Payload
         do {
             let box = try AES.GCM.SealedBox(
@@ -431,8 +464,7 @@ enum EncryptedBackup {
                 continue
             }
             let cookies = payload.accountCookies[record.id] ?? []
-            let newID = (payloadID != nil && !knownIDs.contains(payloadID!))
-                ? payloadID! : UUID()
+            let newID = payloadID.flatMap { knownIDs.contains($0) || reservedIDs.contains($0) ? nil : $0 } ?? UUID()
             idMap[record.id] = newID
             knownIDs.insert(newID)
             knownNames.insert(nameKey)
@@ -446,7 +478,8 @@ enum EncryptedBackup {
                 cookies: cookies,
                 createdAt: record.createdAtMs.map {
                     Date(timeIntervalSince1970: TimeInterval($0) / 1000)
-                } ?? Date()
+                } ?? Date(),
+                tags: record.tags
             ))
         }
 
@@ -455,6 +488,7 @@ enum EncryptedBackup {
             group(from: record, idMap: idMap, liveIDs: liveIDs)
         }
         return ImportResult(
+            preferences: payload.iosSettings,
             addedAccounts: added,
             skippedAccounts: skipped,
             totalCookies: totalCookies,
@@ -762,16 +796,17 @@ enum EncryptedBackup {
         var skills: [PayloadStub]
         var plugins: [PayloadStub]
         var siteAdapterOverrides: [PayloadStub]
+        var iosSettings: Preferences?
 
         enum CodingKeys: String, CodingKey {
             case version, exportedAtMs, accounts, accountCookies, groupChats
-            case externalAgents, skills, plugins, siteAdapterOverrides
+            case externalAgents, skills, plugins, siteAdapterOverrides, iosSettings
         }
 
         init(version: Int, exportedAtMs: Int64, accounts: [PayloadAccount],
              accountCookies: [String: [StoredCookie]], groupChats: [PayloadGroup],
              externalAgents: [PayloadStub], skills: [PayloadStub],
-             plugins: [PayloadStub], siteAdapterOverrides: [PayloadStub]) {
+             plugins: [PayloadStub], siteAdapterOverrides: [PayloadStub], iosSettings: Preferences?) {
             self.version = version
             self.exportedAtMs = exportedAtMs
             self.accounts = accounts
@@ -781,15 +816,17 @@ enum EncryptedBackup {
             self.skills = skills
             self.plugins = plugins
             self.siteAdapterOverrides = siteAdapterOverrides
+            self.iosSettings = iosSettings
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             version = (try? container.decodeIfPresent(Int.self, forKey: .version)) ?? 1
             exportedAtMs = (try? container.decodeIfPresent(Int64.self, forKey: .exportedAtMs)) ?? 0
-            accounts = (try? container.decodeIfPresent([PayloadAccount].self, forKey: .accounts)) ?? []
-            accountCookies = (try? container.decodeIfPresent(
-                [String: [StoredCookie]].self, forKey: .accountCookies)) ?? [:]
+            accounts = try container.decode([PayloadAccount].self, forKey: .accounts)
+            accountCookies = try container.decodeIfPresent(
+                [String: [StoredCookie]].self, forKey: .accountCookies) ?? [:]
+            iosSettings = try? container.decodeIfPresent(Preferences.self, forKey: .iosSettings)
             groupChats = (try? container.decodeIfPresent([PayloadGroup].self, forKey: .groupChats)) ?? []
             externalAgents = (try? container.decodeIfPresent([PayloadStub].self, forKey: .externalAgents)) ?? []
             skills = (try? container.decodeIfPresent([PayloadStub].self, forKey: .skills)) ?? []
@@ -833,7 +870,7 @@ enum EncryptedBackup {
         var autoApproveMode: String
         var dataStoreId: String?
 
-        init(id: String, alias: String, email: String?, createdAtMs: Int64, authState: String) {
+        init(id: String, alias: String, email: String?, createdAtMs: Int64, authState: String, tags: [String]) {
             self.id = id
             self.alias = alias
             self.email = email
@@ -851,7 +888,7 @@ enum EncryptedBackup {
             self.cookieSessionOnly = false
             self.lastSyncedAtMs = nil
             self.pinned = false
-            self.tags = []
+            self.tags = tags
             self.emailLocked = false
             self.autoApprove = false
             self.autoApproveMode = "off"

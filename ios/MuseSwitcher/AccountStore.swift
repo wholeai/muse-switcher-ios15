@@ -9,12 +9,14 @@ import SwiftUI
 final class AccountStore: ObservableObject {
     @Published var accounts: [MuseAccount] = []
     @Published var selection: SidebarSelection? = .dashboard
+    @Published var pendingHandoff: ContextHandoffDraft?
     /// Audit log of auto-approved clicks (newest last, capped at 100).
     @Published private(set) var autoApproveLog: [AutoApproveLogEntry] = []
 
     private let fileURL: URL
     private let autoApproveLogURL: URL
     private let selectionKey = "muse-switcher-selected-account"
+    private(set) var retiredAccountIDs: Set<UUID> = []
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -166,11 +168,32 @@ final class AccountStore: ObservableObject {
         let doomed = ids.intersection(existing)
         guard !doomed.isEmpty else { return }
 
+        retiredAccountIDs.formUnion(doomed)
         if case let .account(selectedID) = selection, doomed.contains(selectedID) {
             selectDashboard()
         }
         accounts.removeAll { doomed.contains($0.id) }
         save()
+        purgeRemovedAccounts(doomed)
+    }
+
+    /// Persist the new list before purging old logins. Imported IDs must not
+    /// reuse an ID whose WebKit/session cleanup could still be running.
+    func replaceAccounts(with restored: [MuseAccount]) throws {
+        let old = Set(accounts.map(\.id))
+        let reserved = old.union(retiredAccountIDs)
+        guard restored.allSatisfy({ !reserved.contains($0.id) }) else {
+            throw EncryptedBackup.BackupError.corrupted
+        }
+        let data = try JSONEncoder().encode(restored)
+        try data.write(to: fileURL, options: .atomic)
+        retiredAccountIDs.formUnion(old)
+        selectDashboard()
+        accounts = restored
+        purgeRemovedAccounts(old)
+    }
+
+    private func purgeRemovedAccounts(_ doomed: Set<UUID>) {
         for id in doomed {
             // The proxy password must not outlive the account either.
             ProxyKeychain.delete(accountID: id)
@@ -206,9 +229,13 @@ final class AccountStore: ObservableObject {
         }
     }
 
-    func renameAccount(id: UUID, newName: String) {
+    func renameAccount(id: UUID, newName: String, tags: [String]? = nil) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
         accounts[index].name = newName
+        if let tags {
+            var seen: Set<String> = []
+            accounts[index].tags = tags.filter { seen.insert($0.lowercased()).inserted }
+        }
         save()
     }
 
@@ -257,11 +284,13 @@ final class AccountStore: ObservableObject {
     }
 
     func selectAccount(id: UUID) {
+        if pendingHandoff?.targetID != id { pendingHandoff = nil }
         selection = .account(id)
         UserDefaults.standard.set(id.uuidString, forKey: selectionKey)
     }
 
     func selectDashboard() {
+        pendingHandoff = nil
         selection = .dashboard
         UserDefaults.standard.removeObject(forKey: selectionKey)
     }

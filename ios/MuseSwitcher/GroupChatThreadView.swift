@@ -374,14 +374,14 @@ struct GroupChatThreadView: View {
         case .a2aRelay:
             return L("Members can @ another member in a reply to hand off automatically. Target one member to start a relay — @all leaves nobody to hand off to.")
         case .commander:
-            return L("First target is commander: it assigns sub-tasks, the rest execute in parallel, then the commander synthesizes. Member order matters.")
+            return L("The selected commander assigns sub-tasks, workers answer in order, then the commander synthesizes.")
         }
     }
 
     // MARK: - Feed
 
     private func feed(_ group: GroupChatGroup, proxy: ScrollViewProxy) -> some View {
-        ScrollView {
+        ScrollView(.vertical, showsIndicators: true) {
             LazyVStack(spacing: 12) {
                 if group.messages.isEmpty {
                     emptyState(group)
@@ -739,13 +739,13 @@ extension GroupChatThreadView {
                         }
                     }
                 } label: {
-                    Label(discussionRounds == 1 ? L("1 round") : String(format: L("%@ rounds"), "\(discussionRounds)"),
+                    Label(discussionRounds == 1 || group.workflowMode == .commander ? L("1 round") : String(format: L("%@ rounds"), "\(discussionRounds)"),
                           systemImage: "arrow.triangle.2.circlepath")
                         .font(.caption.weight(.semibold))
                 }
-                .disabled(isRunningThisGroup || group.workflowMode == .a2aRelay)
+                .disabled(isRunningThisGroup || group.workflowMode == .a2aRelay || group.workflowMode == .commander)
                 Spacer(minLength: 0)
-                if discussionRounds > 1 {
+                if discussionRounds > 1, group.workflowMode != .commander, group.workflowMode != .a2aRelay {
                     Text(L("Members reply to each other each extra round — quota multiplies."))
                         .font(.caption2).foregroundStyle(.orange).lineLimit(2)
                 }
@@ -941,7 +941,7 @@ extension GroupChatThreadView {
     }
 
     private func mentionPicker(_ candidates: [MentionCandidate], token: MentionToken) -> some View {
-        ScrollView {
+        ScrollView(.vertical, showsIndicators: true) {
             VStack(spacing: 0) {
                 ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
                     Button {
@@ -1097,7 +1097,7 @@ extension GroupChatThreadView {
             autoClaude: autoClaude,
             accounts: store,
             groups: groupStore,
-            discussionRounds: group.workflowMode == .a2aRelay ? 1 : discussionRounds,
+            discussionRounds: (group.workflowMode == .a2aRelay || group.workflowMode == .commander) ? 1 : discussionRounds,
             quote: quoteMessage,
             attachments: pendingAttachments
         ) {
@@ -1163,6 +1163,10 @@ extension GroupChatThreadView {
 
     private func applyTemplate(_ template: GroupScenarioTemplate) {
         guard var fresh = groupStore.group(id: groupID), !engine.isRunning else { return }
+        guard aliveMembers(fresh).count >= 2 else {
+            showNotice(L("Commander needs at least two members."))
+            return
+        }
         fresh.workflowMode = .commander
         let roles = template.roles(appLanguage)
         for index in fresh.members.indices {
@@ -1176,13 +1180,14 @@ extension GroupChatThreadView {
     }
 
     /// Long PNG share (upstream share card, mobile renderer): emails and
-    /// keys are always redacted; height is capped by truncating each
-    /// message, never by dropping the newest round silently.
+    /// keys are redacted; prefer the newest entries when the image reaches
+    /// its size limit and mark any truncation in the footer.
     private func sharePNG(_ group: GroupChatGroup, latestRoundOnly: Bool) {
         var messages = group.messages
         if latestRoundOnly, let lastUser = messages.lastIndex(where: { $0.isUser }) {
             messages = Array(messages[lastUser...])
         }
+        let omittedEarlier = messages.count > 60
         messages = Array(messages.suffix(60))
         guard !messages.isEmpty else { return }
         let width: CGFloat = 900
@@ -1198,26 +1203,40 @@ extension GroupChatThreadView {
                 attributes: [.font: font], context: nil)
             return ceil(rect.height)
         }
-        let title = GroupChatLogic.redactSensitiveText(group.name)
-        var totalHeight = padding * 2 + height(of: title, font: titleFont) + 28
-        var blocks: [(name: String, body: String)] = []
-        for message in messages {
+        let title = GroupChatLogic.redactSensitiveText(String(group.name.prefix(120)))
+        let headingHeight = height(of: title, font: titleFont) + 28
+        let footerReserve: CGFloat = 84
+        let maxHeight: CGFloat = 12_000 // 900 x 12,000 at 1x, not device scale
+        var usedHeight = padding + headingHeight
+        var truncated = omittedEarlier
+        var blocks: [(name: String, body: String, nameHeight: CGFloat, bodyHeight: CGFloat)] = []
+        for message in messages.reversed() {
             let name = GroupChatLogic.redactSensitiveText(
-                message.isUser ? L("Me") : message.senderName)
+                message.isUser ? L("Me") : String(message.senderName.prefix(120)))
                 + (message.stageLabel.map { " · \(L($0))" } ?? "")
             var body = GroupChatLogic.redactSensitiveText(String(message.content.prefix(2400)))
+            if message.content.count > 2400 { body += "…"; truncated = true }
             if let quote = message.quoteSnippet, !quote.isEmpty {
                 body = "> \(GroupChatLogic.redactSensitiveText(String(quote.prefix(300))))\n\n" + body
             }
             if let atts = message.attachments, !atts.isEmpty {
                 body += "\n[\(atts.count) photo(s)]"
             }
-            blocks.append((name, body))
-            totalHeight += height(of: name, font: nameFont) + 6 + height(of: body, font: bodyFont) + 30
+            let nameHeight = height(of: name, font: nameFont)
+            let bodyHeight = height(of: body, font: bodyFont)
+            let blockHeight = nameHeight + 6 + bodyHeight + 30
+            guard usedHeight + blockHeight + footerReserve <= maxHeight else {
+                truncated = true
+                break
+            }
+            blocks.append((name, body, nameHeight, bodyHeight))
+            usedHeight += blockHeight
         }
-        totalHeight += height(of: "Muse Switcher", font: smallFont)
-        let cappedHeight = min(totalHeight, 16000)
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: cappedHeight))
+        let cappedHeight = usedHeight + footerReserve
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: cappedHeight), format: format)
         let image = renderer.image { context in
             UIColor.systemBackground.setFill()
             context.fill(CGRect(x: 0, y: 0, width: width, height: cappedHeight))
@@ -1225,23 +1244,26 @@ extension GroupChatThreadView {
             (title as NSString).draw(
                 in: CGRect(x: padding, y: y, width: width - padding * 2, height: height(of: title, font: titleFont)),
                 withAttributes: [.font: titleFont, .foregroundColor: UIColor.label])
-            y += height(of: title, font: titleFont) + 28
-            for block in blocks {
-                if y > cappedHeight - 80 { break }
+            y += headingHeight
+            for block in blocks.reversed() {
                 (block.name as NSString).draw(
-                    in: CGRect(x: padding, y: y, width: width - padding * 2, height: height(of: block.name, font: nameFont)),
+                    in: CGRect(x: padding, y: y, width: width - padding * 2, height: block.nameHeight),
                     withAttributes: [.font: nameFont, .foregroundColor: UIColor.systemIndigo])
-                y += height(of: block.name, font: nameFont) + 6
+                y += block.nameHeight + 6
                 (block.body as NSString).draw(
-                    in: CGRect(x: padding, y: y, width: width - padding * 2, height: height(of: block.body, font: bodyFont)),
+                    in: CGRect(x: padding, y: y, width: width - padding * 2, height: block.bodyHeight),
                     withAttributes: [.font: bodyFont, .foregroundColor: UIColor.label])
-                y += height(of: block.body, font: bodyFont) + 30
+                y += block.bodyHeight + 30
             }
-            ("Muse Switcher" as NSString).draw(
+            let footer = truncated ? L("Muse Switcher · Transcript shortened; use Markdown for more.") : "Muse Switcher"
+            (footer as NSString).draw(
                 at: CGPoint(x: padding, y: cappedHeight - padding),
                 withAttributes: [.font: smallFont, .foregroundColor: UIColor.secondaryLabel])
         }
-        guard let data = image.pngData() else { return }
+        guard let data = image.pngData() else {
+            showAlert(title: L("Share failed"), text: L("Could not encode the transcript image."))
+            return
+        }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("group-share-\(Int(Date().timeIntervalSince1970)).png")
         do {
@@ -1749,7 +1771,7 @@ private struct GroupChatInfoSheet: View {
 
     var body: some View {
         AppNavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 18) {
                     section("Where your message goes", [
                         ("bubble.left.and.bubble.right",

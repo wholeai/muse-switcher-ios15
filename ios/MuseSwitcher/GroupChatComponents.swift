@@ -162,8 +162,8 @@ struct SnapshotAvatar: View {
 
 /// Splits reply text into plain and ```mermaid segments. The diagram is
 /// rendered natively (node boxes + labelled edges) — no web view, no
-/// remote script — with the source one tap away (upstream mermaid-lite
-/// behaviour, mobile form).
+/// remote script. The source and optional external editor are available
+/// without passing any message content in the URL.
 struct GroupRichText: View {
     let text: String
     var body: some View {
@@ -204,7 +204,7 @@ struct GroupRichText: View {
 struct MermaidLiteView: View {
     @AppStorage("appLanguage") private var appLanguage = "en"
     let source: String
-    @State private var showSource = false
+    @State private var showSource = true
     @State private var copied = false
 
     private var edges: [(from: String, label: String?, to: String)] {
@@ -254,8 +254,10 @@ struct MermaidLiteView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Color.accentColor)
                 Spacer()
-                Button(showSource ? L("Diagram") : L("Source")) { showSource.toggle() }
-                    .font(.caption.weight(.semibold))
+                if !edges.isEmpty {
+                    Button(showSource ? L("Diagram") : L("Source")) { showSource.toggle() }
+                        .font(.caption.weight(.semibold))
+                }
                 Button {
                     UIPasteboard.general.string = source
                     copied = true
@@ -283,6 +285,12 @@ struct MermaidLiteView: View {
                         }
                         nodeBox(edge.to)
                     }
+                }
+            }
+            if let editor = URL(string: "https://mermaid.live/") {
+                Link(destination: editor) {
+                    Label(L("Open mermaid.live in browser"), systemImage: "safari")
+                        .font(.caption)
                 }
             }
         }

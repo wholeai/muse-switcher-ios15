@@ -18,7 +18,7 @@ struct CookieTutorialView: View {
 
     var body: some View {
         AppNavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 16) {
                     header
                     securityWarning
@@ -304,7 +304,7 @@ struct ProxyTutorialView: View {
 
     var body: some View {
         AppNavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 16) {
                     header
                     freeProxyWarning

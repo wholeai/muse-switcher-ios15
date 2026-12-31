@@ -40,7 +40,7 @@ struct GroupChatsView: View {
     var embedded: Bool = false
     @EnvironmentObject private var store: AccountStore
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var engine = GroupChatEngine()
+    @ObservedObject private var engine = GroupChatEngine.shared
     @StateObject private var groupStore = GroupChatStore.shared
 
     @State private var selectedGroupID: UUID?
@@ -580,12 +580,12 @@ private struct GroupEditorView: View {
     }
 
     private var canSave: Bool {
-        !trimmedName.isEmpty && !selectedOrder.isEmpty
+        !trimmedName.isEmpty && selectedOrder.count >= (mode == .commander ? 2 : 1)
     }
 
     var body: some View {
         AppNavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 18) {
                     nameSection
                     membersSection
@@ -857,10 +857,17 @@ private struct GroupEditorView: View {
                     .foregroundStyle(.orange)
             }
             if mode == .commander, selectedOrder.count < 2 {
-                Label(L("Commander needs at least two members — the first commands, the rest execute."),
+                Label(L("Commander needs at least two members."),
                       systemImage: "person.2")
                     .font(.caption)
                     .foregroundStyle(.orange)
+            }
+            if mode == .commander, let commanderID = selectedOrder.first {
+                Picker(L("Commander"), selection: commanderSelection(fallback: commanderID)) {
+                    ForEach(selectedOrder, id: \.self) { id in
+                        Text(store.account(id: id)?.name ?? L("Unavailable account")).tag(id)
+                    }
+                }
             }
             if mode == .a2aRelay, selectedOrder.count < 2 {
                 Label(L("A handoff needs someone to hand off to — pick at least two members."),
@@ -873,13 +880,19 @@ private struct GroupEditorView: View {
                     Button(template.name(appLanguage)) { applyTemplate(template) }
                 }
             } label: {
-                Label(L("Apply scenario template"), systemImage: "rectangle.stack")
+                Label(pendingTemplate?.name(appLanguage) ?? L("Apply scenario template"), systemImage: "rectangle.stack")
                     .font(.subheadline.weight(.semibold))
             }
-            Text(L("A template sets Commander mode, member roles in order, and shared context. Apply it in the thread after saving if you want roles written immediately."))
+            Text(L("A template starts in Commander mode and prefills member roles in order and shared context when saved."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func commanderSelection(fallback: UUID) -> Binding<UUID> {
+        Binding(get: { selectedOrder.first ?? fallback }, set: { id in
+            selectedOrder = [id] + selectedOrder.filter { $0 != id }
+        })
     }
 
     private func applyTemplate(_ template: GroupScenarioTemplate) {
@@ -890,7 +903,6 @@ private struct GroupEditorView: View {
 
     private func applyPendingTemplate(to group: inout GroupChatGroup) {
         guard let template = pendingTemplate else { return }
-        group.workflowMode = .commander
         let roles = template.roles(appLanguage)
         for index in group.members.indices {
             group.members[index].role = roles[min(index, roles.count - 1)]
@@ -916,7 +928,7 @@ private struct GroupEditorView: View {
         case .a2aRelay:
             return L("Members can @mention another member in a reply to hand off automatically.")
         case .commander:
-            return L("First member commands: assigns sub-tasks, others execute in parallel, commander synthesizes.")
+            return L("The selected commander assigns sub-tasks, workers reply in order, then the commander synthesizes.")
         }
     }
 
@@ -967,7 +979,7 @@ private struct GroupEditorView: View {
         // Re-check at tap time: an account deleted while this sheet was
         // open must not be written back in.
         let liveOrder = selectedOrder.filter { store.account(id: $0) != nil }
-        guard !liveOrder.isEmpty, !trimmedName.isEmpty else { return }
+        guard liveOrder.count >= (mode == .commander ? 2 : 1), !trimmedName.isEmpty else { return }
 
         if let existing {
             guard var fresh = groupStore.group(id: existing.id) else {
@@ -989,7 +1001,7 @@ private struct GroupEditorView: View {
             fresh.maxRelayHops = hops
             applyPendingTemplate(to: &fresh)
             groupStore.updateGroup(fresh)
-            if previousIDs != liveOrder {
+            if previousIDs != liveOrder || pendingTemplate != nil {
                 // A new member has never seen the shared context, and the
                 // roster every member was briefed with is now wrong.
                 engine.invalidateKnowledge(groupID: fresh.id)
@@ -1048,7 +1060,7 @@ private struct GroupKnowledgeView: View {
 
     var body: some View {
         AppNavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 18) {
                     Text(L("Folded into the next prompt each member receives after you save — once per account, inside its own open chat, so that first reply carries a little extra quota."))
                         .font(.subheadline)
@@ -1312,7 +1324,7 @@ private struct GroupSkillEditorView: View {
 
     var body: some View {
         AppNavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(L("Skill name")).font(.headline)

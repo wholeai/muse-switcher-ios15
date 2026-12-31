@@ -462,6 +462,7 @@ struct DashboardView: View {
     @ObservedObject private var updateChecker = UpdateChecker.shared
     @State private var showImporter = false
     @State private var activeSheet: DashboardSheet?
+    @State private var queuedHandoff: ContextHandoffDraft?
     @State private var detailAccount: MuseAccount?
     @State private var alertMessage: String?
     @State private var showAlert = false
@@ -496,7 +497,7 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        ScrollView {
+        ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 16) {
                 header
                     .padding(.horizontal, 16)
@@ -569,7 +570,7 @@ struct DashboardView: View {
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
             importPlainBackup(result: result)
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: finishHandoff) { sheet in
             switch sheet {
             case .manage:
                 ManageAccountsView()
@@ -577,6 +578,8 @@ struct DashboardView: View {
                 RenameAccountView(account: account)
             case .proxy(let account):
                 ProxySettingsView(account: account)
+            case .handoff(let account):
+                ContextHandoffView(source: account) { queuedHandoff = $0 }
             case .share(let url):
                 ShareSheet(items: [url])
             }
@@ -912,6 +915,14 @@ struct DashboardView: View {
     /// detail first, then the same actions the old dashboard card
     /// menu had.
     @ViewBuilder
+    private func finishHandoff() {
+        guard let draft = queuedHandoff else { return }
+        queuedHandoff = nil
+        guard store.account(id: draft.targetID) != nil, !GroupChatEngine.shared.isRunning else { return }
+        store.pendingHandoff = draft
+        store.selectAccount(id: draft.targetID)
+    }
+
     private func accountMenu(_ account: MuseAccount) -> some View {
         Button {
             detailAccount = account
@@ -922,6 +933,14 @@ struct DashboardView: View {
             store.selectAccount(id: account.id)
         } label: {
             Label(L("Open account"), systemImage: "arrow.up.forward.app")
+        }
+        if let reading = quota.snapshots[account.id], reading.isLowForHandoff {
+            Button {
+                activeSheet = .handoff(account)
+            } label: {
+                Label(L("Hand off to another account"), systemImage: "arrow.left.arrow.right")
+            }
+            .disabled(store.accounts.count < 2)
         }
         Button {
             activeSheet = .rename(account)
@@ -1127,7 +1146,7 @@ struct MonitorView: View {
 
     var body: some View {
         AppNavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 16) {
                     if store.accounts.isEmpty {
                         Text(L("No accounts yet"))
@@ -1144,6 +1163,7 @@ struct MonitorView: View {
                             monitorRow(account)
                         }
                     }
+                    UsageAnalysisCard()
                     hourlyUsageCard
                     scheduledTasksCard
                     autoApproveCard
@@ -1491,6 +1511,8 @@ struct AccountDetailView: View {
                     RenameAccountView(account: account)
                 case .proxy(let account):
                     ProxySettingsView(account: account)
+                case .handoff:
+                    EmptyView() // The handoff sheet is only launched from a dashboard card.
                 case .share(let url):
                     ShareSheet(items: [url])
                 }
@@ -1694,8 +1716,8 @@ struct SettingsView: View {
     @ObservedObject private var quotaService = QuotaService.shared
     @State private var activeSheet: SettingsSheet?
     @State private var pendingShareURL: URL?
-    @State private var showPlainImporter = false
-    @State private var showEncryptedImporter = false
+    @State private var showBackupImporter = false
+    @State private var importEncryptedOnly = true
     @State private var alertTitle = ""
     @State private var alertMessage: String?
     @State private var showAlert = false
@@ -1705,6 +1727,7 @@ struct SettingsView: View {
         case share(URL)
         case encryptedExport
         case encryptedImport(Data)
+        case webDAV
 
         var id: String {
             switch self {
@@ -1712,6 +1735,7 @@ struct SettingsView: View {
             case .share(let url): return "share-\(url.path)"
             case .encryptedExport: return "encrypted-export"
             case .encryptedImport: return "encrypted-import"
+            case .webDAV: return "backup-webdav"
             }
         }
     }
@@ -1752,6 +1776,8 @@ struct SettingsView: View {
                     EncryptedBackupExportView { url in
                         pendingShareURL = url
                     }
+                case .webDAV:
+                    BackupWebDAVView()
                 case .encryptedImport(let data):
                     EncryptedBackupImportView(data: data) { message in
                         alertTitle = L("Import backup")
@@ -1760,15 +1786,16 @@ struct SettingsView: View {
                     }
                 }
             }
-            .fileImporter(isPresented: $showPlainImporter, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
-                importPlainBackup(result: result)
-            }
             .fileImporter(
-                isPresented: $showEncryptedImporter,
-                allowedContentTypes: [UTType(filenameExtension: "musebackup") ?? .data, .data, .json],
+                isPresented: $showBackupImporter,
+                allowedContentTypes: importEncryptedOnly ? [UTType(filenameExtension: "musebackup") ?? .data, .data] : [.json],
                 allowsMultipleSelection: false
             ) { result in
-                importEncryptedFile(result: result)
+                if importEncryptedOnly {
+                    importEncryptedFile(result: result)
+                } else {
+                    importPlainBackup(result: result)
+                }
             }
             .alert(alertTitle, isPresented: $showAlert) {
                 Button("OK", role: .cancel) {}
@@ -1946,7 +1973,12 @@ struct SettingsView: View {
                 systemImage: "lock.open",
                 tint: .purple
             ) {
-                showEncryptedImporter = true
+                importEncryptedOnly = true
+                showBackupImporter = true
+            }
+            settingsRow(title: L("WebDAV backup"), subtitle: L("Manual upload and download"),
+                        systemImage: "cloud", tint: .purple) {
+                activeSheet = .webDAV
             }
         } header: {
             Text(L("Encrypted backup"))
@@ -1971,7 +2003,8 @@ struct SettingsView: View {
                 systemImage: "square.and.arrow.down",
                 tint: .indigo
             ) {
-                showPlainImporter = true
+                importEncryptedOnly = false
+                showBackupImporter = true
             }
         } header: {
             Text(L("Plain JSON backup"))
@@ -2214,35 +2247,19 @@ struct EncryptedBackupExportView: View {
         }
         isExporting = true
         errorMessage = nil
-        let accounts = store.accounts
-        let groups = GroupChatStore.shared.groups
-        let includeGroups = self.includeGroups
-        // PBKDF2 at 120k iterations is deliberately slow; keep it
-        // off the main thread so the sheet does not freeze.
-        Task.detached(priority: .userInitiated) {
+        Task { @MainActor in
+            defer { isExporting = false }
             do {
-                let data = try EncryptedBackup.exportData(
-                    accounts: accounts,
-                    groups: groups,
-                    includeGroups: includeGroups,
-                    password: trimmed
-                )
+                let data = try await makeEncryptedBackup(store: store, password: trimmed, includeGroups: includeGroups)
                 let formatter = DateFormatter()
                 formatter.dateFormat = "yyyy-MM-dd"
                 let fileName = "muse-switcher-backup-\(formatter.string(from: Date())).musebackup"
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-                try data.write(to: url)
-                await MainActor.run {
-                    isExporting = false
-                    onExported(url)
-                    dismiss()
-                }
+                try data.write(to: url, options: .atomic)
+                onExported(url)
+                dismiss()
             } catch {
-                await MainActor.run {
-                    isExporting = false
-                    errorMessage = (error as? LocalizedError)?.errorDescription
-                        ?? L("Could not create the encrypted backup.")
-                }
+                errorMessage = error.localizedDescription
             }
         }
     }
@@ -2258,6 +2275,11 @@ struct EncryptedBackupImportView: View {
     @State private var password = ""
     @State private var errorMessage: String?
     @State private var isImporting = false
+    @State private var overwrite = false
+    @State private var restoreSettings = true
+    @State private var preview: EncryptedBackup.ImportResult?
+    @State private var showConfirmation = false
+    @ObservedObject private var engine = GroupChatEngine.shared
 
     var body: some View {
         AppNavigationView {
@@ -2265,8 +2287,16 @@ struct EncryptedBackupImportView: View {
                 Section {
                     SecureField(L("Backup password"), text: $password)
                         .textContentType(.password)
+                    Picker(L("Restore accounts"), selection: $overwrite) {
+                        Text(L("Merge (skip duplicates)")).tag(false)
+                        Text(L("Replace all accounts")).tag(true)
+                    }
+                    Toggle(L("Restore app preferences if present"), isOn: $restoreSettings)
                 } footer: {
-                    Text(L("Enter the password for this backup file. Accounts already on this iPhone are skipped; imported accounts start with auto-approve off and no proxy."))
+                    Text(L("Replacing removes current accounts and their sessions and updates matching groups. Other groups may need their members selected again. Imported accounts start with auto-approve off and no proxy."))
+                }
+                if engine.isRunning {
+                    Text(L("Wait for the group chat to finish before restoring a backup."))
                 }
                 if let errorMessage {
                     Section {
@@ -2276,6 +2306,7 @@ struct EncryptedBackupImportView: View {
                     }
                 }
             }
+            .disabled(isImporting)
             .navigationTitle(L("Import encrypted backup"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2283,14 +2314,27 @@ struct EncryptedBackupImportView: View {
                     Button(L("Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L("Import")) {
-                        importBackup()
-                    }
-                    .disabled(isImporting || password.isEmpty)
+                    Button(L("Review")) { importBackup() }
+                        .disabled(isImporting || password.isEmpty || engine.isRunning)
                 }
             }
         }
         .compatibleSheetHeight(showsGrabber: true)
+        .interactiveDismissDisabled(isImporting)
+        .confirmationDialog(overwrite ? L("Replace all accounts?") : L("Merge accounts?"),
+                            isPresented: $showConfirmation, titleVisibility: .visible) {
+            if overwrite {
+                Button(L("Replace accounts"), role: .destructive) { applyImport() }
+            } else {
+                Button(L("Merge accounts")) { applyImport() }
+            }
+            Button(L("Cancel"), role: .cancel) { preview = nil }
+        } message: {
+            if let preview {
+                Text(String(format: L("Restore %@ account(s); skip %@ duplicate(s)."),
+                            "\(preview.addedAccounts.count)", "\(preview.skippedAccounts)"))
+            }
+        }
     }
 
     private func importBackup() {
@@ -2298,35 +2342,43 @@ struct EncryptedBackupImportView: View {
         errorMessage = nil
         let data = self.data
         let password = self.password
-        let existing = store.accounts
-        Task.detached(priority: .userInitiated) {
+        let existing = overwrite ? [] : store.accounts
+        var reserved = store.retiredAccountIDs
+        if overwrite { reserved.formUnion(store.accounts.map(\.id)) }
+        let reservedIDs = reserved
+        Task { @MainActor in
+            defer { isImporting = false }
             do {
-                let result = try EncryptedBackup.importData(
-                    data, password: password, existing: existing)
-                await MainActor.run {
-                    isImporting = false
-                    var addedCount = 0
-                    for account in result.addedAccounts {
-                        if store.addImportedAccount(account) {
-                            addedCount += 1
-                        }
-                    }
-                    let addedGroups = GroupChatStore.shared.importGroups(result.groups)
-                    let message = String(
-                        format: L("Imported %@ account(s) with %@ cookies, skipped %@ duplicate(s), added %@ group chat(s)."),
-                        "\(addedCount)", "\(result.totalCookies)",
-                        "\(result.skippedAccounts)", "\(addedGroups)")
-                    dismiss()
-                    onImported(message)
-                }
-            } catch {
-                await MainActor.run {
-                    isImporting = false
-                    errorMessage = (error as? LocalizedError)?.errorDescription
-                        ?? L("Decryption failed: wrong password or corrupted file.")
-                }
-            }
+                preview = try await Task.detached(priority: .userInitiated) {
+                    try EncryptedBackup.importData(data, password: password, existing: existing, reservedIDs: reservedIDs)
+                }.value
+                showConfirmation = true
+            } catch { errorMessage = error.localizedDescription }
         }
+    }
+
+    private func applyImport() {
+        guard let result = preview else { return }
+        preview = nil
+        guard !engine.isRunning else {
+            errorMessage = L("Wait for the group chat to finish before restoring a backup.")
+            return
+        }
+        do {
+            let added: Int
+            if overwrite {
+                try store.replaceAccounts(with: result.addedAccounts)
+                added = result.addedAccounts.count
+            } else {
+                added = result.addedAccounts.filter { store.addImportedAccount($0) }.count
+            }
+            if restoreSettings { result.preferences?.restore() }
+            let addedGroups = GroupChatStore.shared.importGroups(result.groups, replacingMatches: overwrite)
+            let message = String(format: L("Restored %@ account(s), skipped %@ duplicate(s), restored %@ group chat(s)."),
+                                 "\(added)", "\(result.skippedAccounts)", "\(addedGroups)")
+            dismiss()
+            onImported(message)
+        } catch { errorMessage = error.localizedDescription }
     }
 }
 
@@ -2337,6 +2389,7 @@ private enum DashboardSheet: Identifiable {
     case manage
     case rename(MuseAccount)
     case proxy(MuseAccount)
+    case handoff(MuseAccount)
     case share(URL)
 
     var id: String {
@@ -2347,6 +2400,8 @@ private enum DashboardSheet: Identifiable {
             return "rename-\(account.id.uuidString)"
         case .proxy(let account):
             return "proxy-\(account.id.uuidString)"
+        case .handoff(let account):
+            return "handoff-\(account.id.uuidString)"
         case .share(let url):
             return "share-\(url.path)"
         }
@@ -2802,11 +2857,13 @@ struct RenameAccountView: View {
     @EnvironmentObject private var store: AccountStore
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
+    @State private var tagText: String
     @FocusState private var nameIsFocused: Bool
 
     init(account: MuseAccount) {
         self.account = account
         _name = State(initialValue: account.name)
+        _tagText = State(initialValue: account.tags.joined(separator: ", "))
     }
 
     var body: some View {
@@ -2821,7 +2878,10 @@ struct RenameAccountView: View {
                             .onSubmit { save() }
                     }
                 } footer: {
-                    Text(L("Only the name shown in this app changes. The Muse account itself is untouched."))
+                    Text(L("These edits only change how the account is shown in this app."))
+                }
+                Section {
+                    TextField(L("Tags (comma separated)"), text: $tagText)
                 }
             }
             .navigationTitle(L("Rename account"))
@@ -2843,7 +2903,8 @@ struct RenameAccountView: View {
     private func save() {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
-        store.renameAccount(id: account.id, newName: trimmed)
+        let tags = tagText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        store.renameAccount(id: account.id, newName: trimmed, tags: tags.filter { !$0.isEmpty })
         dismiss()
     }
 }

@@ -509,6 +509,8 @@ final class WebViewManager: ObservableObject {
             store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
         } else {
             saveTasks.removeValue(forKey: accountID)?.cancel()
+            if legacyRequest?.accountID == accountID { legacyRequest = nil }
+            if legacyReadyAccountID == accountID { legacyReadyAccountID = nil }
             enqueueCookieWork {
                 do { try self.cookieVault.remove(accountID) }
                 catch { Self.cookieLog.error("Could not remove an account snapshot") }
@@ -680,6 +682,27 @@ final class WebViewManager: ObservableObject {
     }
 
     // MARK: - Cookie mirror
+
+    /// Read the authoritative vault on legacy iOS, including explicit empty
+    /// snapshots. Accounts that have never been opened still use their seed.
+    func accountsForEncryptedBackup(_ store: AccountStore) async throws -> [MuseAccount] {
+        if Self.usesCookieVault { await legacyCookieTask?.value }
+        let accountIDs = liveAccountIDs
+        for id in accountIDs {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                saveCookies(for: id, into: store) { continuation.resume() }
+            }
+        }
+        if Self.usesCookieVault {
+            await legacyCookieTask?.value
+            return try store.accounts.map { account in
+                var copy = account
+                copy.cookies = try cookieVault.read(account.id) ?? account.cookies
+                return copy
+            }
+        }
+        return store.accounts
+    }
 
     /// Reads the live cookies out of an account's web view into the mirror.
     /// No-op until that account's seeding has finished; the value guards

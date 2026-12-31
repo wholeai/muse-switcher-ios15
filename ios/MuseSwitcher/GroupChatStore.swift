@@ -78,18 +78,23 @@ final class GroupChatStore: ObservableObject {
     }
 
     /// Merges groups restored from an encrypted backup: a group
-    /// whose id already exists is skipped, never overwritten, so
-    /// importing the same file twice changes nothing. Returns how
-    /// many groups were added.
+    /// whose id already exists is skipped unless explicitly replacing
+    /// accounts (matching groups then need their restored member IDs).
     @discardableResult
-    func importGroups(_ imported: [GroupChatGroup]) -> Int {
+    func importGroups(_ imported: [GroupChatGroup], replacingMatches: Bool = false) -> Int {
         var added = 0
-        for group in imported where !groups.contains(where: { $0.id == group.id }) {
+        for group in imported {
+            let index = groups.firstIndex(where: { $0.id == group.id })
+            if index != nil && !replacingMatches { continue }
             var cleaned = group
             cleaned.name = Self.cleanedName(group.name) ?? "Group chat"
             cleaned.maxRelayHops = max(1, min(3, group.maxRelayHops))
             cleaned.sharedContext = String(group.sharedContext.prefix(8000))
-            groups.append(cleaned)
+            if let index {
+                groups[index] = cleaned
+            } else {
+                groups.append(cleaned)
+            }
             added += 1
         }
         if added > 0 { save() }
